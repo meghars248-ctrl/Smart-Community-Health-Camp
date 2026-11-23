@@ -1,557 +1,399 @@
-
 <?php
 require_once "database.php";
 
 $message = "";
-$success = false;
-$token = null;
-$selectedCampId = filter_input(INPUT_GET, "camp_id", FILTER_VALIDATE_INT);
+$tokenNumber = null;
+$selectedCampId = isset($_GET['camp_id']) ? (int)$_GET['camp_id'] : 0;
 
-if ($_SERVER["REQUEST_METHOD"] === "POST") {
-    $selectedCampId = filter_input(INPUT_POST, "camp_id", FILTER_VALIDATE_INT);
-    $name = trim($_POST["full_name"] ?? "");
-    $age = filter_input(INPUT_POST, "age", FILTER_VALIDATE_INT);
-    $gender = $_POST["gender"] ?? "";
-    $phone = trim($_POST["phone"] ?? "");
-    $type = $_POST["registration_type"] ?? "Online";
+// QR mode: camp_id exists and type is On-Spot
+$isOnSpot = (
+    isset($_GET['type']) &&
+    $_GET['type'] === 'On-Spot' &&
+    $selectedCampId > 0
+);
+
+$registrationType = $isOnSpot ? "On-Spot" : "Online";
+
+// Fetch camps
+$campStmt = $pdo->query("
+    SELECT camp_id, camp_name, location, camp_date
+    FROM health_camps
+    ORDER BY camp_date ASC
+");
+
+$camps = $campStmt->fetchAll(PDO::FETCH_ASSOC);
+
+// Get selected camp details for QR registration
+$selectedCamp = null;
+
+if ($isOnSpot) {
+    $campStmt = $pdo->prepare("
+        SELECT camp_id, camp_name, location, camp_date
+        FROM health_camps
+        WHERE camp_id = ?
+    ");
+    $campStmt->execute([$selectedCampId]);
+    $selectedCamp = $campStmt->fetch(PDO::FETCH_ASSOC);
+
+    if (!$selectedCamp) {
+        $message = "The selected health camp does not exist.";
+    }
+}
+
+// Registration processing
+if ($_SERVER["REQUEST_METHOD"] === "POST" && empty($message)) {
+
+    $patientName = trim($_POST['patient_name'] ?? '');
+    $age = (int)($_POST['age'] ?? 0);
+    $gender = trim($_POST['gender'] ?? '');
+    $phone = trim($_POST['phone'] ?? '');
+
+    // Camp ID
+    if ($isOnSpot) {
+        $campId = $selectedCampId;
+    } else {
+        $campId = (int)($_POST['camp_id'] ?? 0);
+    }
+
+    // Registration type cannot be changed in QR mode
+    $registrationType = $isOnSpot ? "On-Spot" : "Online";
 
     if (
-        !$selectedCampId ||
-        $name === "" ||
-        strlen($name) > 100 ||
-        $age === false || $age === null || $age < 0 || $age > 120 ||
-        !in_array($gender, ["Female", "Male", "Other"], true) ||
-        !preg_match('/^[0-9+\-\s]{7,20}$/', $phone) ||
-        !in_array($type, ["Online", "On-Spot"], true)
+        empty($patientName) ||
+        $age <= 0 ||
+        empty($gender) ||
+        empty($phone) ||
+        $campId <= 0
     ) {
-        $message = "Please complete all fields with valid details.";
+        $message = "Please fill in all required fields.";
     } else {
+
         try {
-            $pdo->beginTransaction();
 
-            // Lock the camp record while checking availability.
-            $stmt = $pdo->prepare(
-                "SELECT camp_id
-                 FROM health_camps
-                 WHERE camp_id = ?
-                   AND status IN ('Planned', 'Active')
-                   AND camp_date >= CURDATE()
-                 FOR UPDATE"
-            );
-            $stmt->execute([$selectedCampId]);
+            // Verify camp exists
+            $checkCamp = $pdo->prepare("
+                SELECT camp_id
+                FROM health_camps
+                WHERE camp_id = ?
+            ");
+            $checkCamp->execute([$campId]);
 
-            if (!$stmt->fetch()) {
-                throw new RuntimeException(
-                    "This camp is not currently available for registration."
-                );
+            if (!$checkCamp->fetch()) {
+                throw new Exception("Invalid health camp selected.");
             }
 
-            // Save patient information.
-            $stmt = $pdo->prepare(
-                "INSERT INTO patients (full_name, age, gender, phone)
-                 VALUES (?, ?, ?, ?)"
-            );
-            $stmt->execute([$name, $age, $gender, $phone]);
+            $pdo->beginTransaction();
 
-            $patientId = (int) $pdo->lastInsertId();
+            /*
+             * Insert patient
+             * Change column names below only if your patients table
+             * uses different column names.
+             */
 
-            // Generate the next token for this camp.
-            $stmt = $pdo->prepare(
-                "SELECT COALESCE(MAX(token_number), 0) + 1
-                 FROM registrations
-                 WHERE camp_id = ?"
-            );
-            $stmt->execute([$selectedCampId]);
-            $token = (int) $stmt->fetchColumn();
+            $patientStmt = $pdo->prepare("
+                INSERT INTO patients
+                (patient_name, age, gender, phone)
+                VALUES (?, ?, ?, ?)
+            ");
 
-            // Store the registration and token.
-            $stmt = $pdo->prepare(
-                "INSERT INTO registrations
-                 (patient_id, camp_id, token_number, registration_type)
-                 VALUES (?, ?, ?, ?)"
-            );
-            $stmt->execute([
+            $patientStmt->execute([
+                $patientName,
+                $age,
+                $gender,
+                $phone
+            ]);
+
+            $patientId = $pdo->lastInsertId();
+
+            // Generate token separately for each camp
+            $tokenStmt = $pdo->prepare("
+                SELECT COALESCE(MAX(token_number), 0) + 1
+                AS next_token
+                FROM registrations
+                WHERE camp_id = ?
+            ");
+
+            $tokenStmt->execute([$campId]);
+            $tokenNumber = $tokenStmt->fetch(PDO::FETCH_ASSOC)['next_token'];
+
+            // Insert registration
+            $registrationStmt = $pdo->prepare("
+                INSERT INTO registrations
+                (
+                    patient_id,
+                    camp_id,
+                    token_number,
+                    registration_type,
+                    queue_status,
+                    registered_at
+                )
+                VALUES (?, ?, ?, ?, 'Waiting', NOW())
+            ");
+
+            $registrationStmt->execute([
                 $patientId,
-                $selectedCampId,
-                $token,
-                $type
+                $campId,
+                $tokenNumber,
+                $registrationType
             ]);
 
             $pdo->commit();
-            $success = true;
-            $message = "Your registration was successful!";
-        } catch (Throwable $e) {
+
+            $message = "Registration successful!";
+
+        } catch (Exception $e) {
+
             if ($pdo->inTransaction()) {
                 $pdo->rollBack();
             }
 
-            $message = $e instanceof RuntimeException
-                ? $e->getMessage()
-                : "Registration could not be completed. Please try again.";
+            $message = "Registration failed: " . $e->getMessage();
         }
     }
 }
-
-// Load camps that are open for registration.
-$stmt = $pdo->query(
-    "SELECT camp_id, camp_name, location, camp_date, status
-     FROM health_camps
-     WHERE status IN ('Planned', 'Active')
-       AND camp_date >= CURDATE()
-     ORDER BY camp_date ASC"
-);
-$camps = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-$validCampIds = array_map(
-    static fn($camp) => (int) $camp["camp_id"],
-    $camps
-);
-
-if (
-    !$success &&
-    $selectedCampId &&
-    !in_array($selectedCampId, $validCampIds, true)
-) {
-    $selectedCampId = null;
-}
 ?>
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-    <title>Patient Registration | Smart Community Health Camp</title>
+<title>Patient Registration</title>
 
-    <link rel="stylesheet" href="css/style.css">
+<style>
+body {
+    font-family: Arial, sans-serif;
+    background: #f0f6ff;
+    margin: 0;
+    padding: 20px;
+}
 
-    <style>
-        * {
-            box-sizing: border-box;
-        }
+.container {
+    max-width: 850px;
+    margin: auto;
+    background: white;
+    padding: 30px;
+    border-radius: 15px;
+    box-shadow: 0 5px 20px rgba(0,0,0,0.1);
+}
 
-        body.registration-page {
-            margin: 0;
-            min-height: 100vh;
-            background: #f0f7ff;
-            color: #183153;
-            font-family: "Segoe UI", Arial, sans-serif;
-        }
+h1 {
+    color: #123d75;
+}
 
-        .registration-hero {
-            padding: 38px 20px;
-            text-align: center;
-            color: #fff;
-            background: linear-gradient(120deg, #075bb5, #0878e8, #12a6cb);
-        }
+label {
+    display: block;
+    margin-top: 18px;
+    font-weight: bold;
+}
 
-        .registration-hero h1 {
-            margin: 0 0 10px;
-            font-size: clamp(28px, 4vw, 40px);
-        }
+input, select {
+    width: 100%;
+    padding: 14px;
+    margin-top: 8px;
+    border: 1px solid #ccc;
+    border-radius: 8px;
+    box-sizing: border-box;
+    font-size: 16px;
+}
 
-        .registration-hero p {
-            margin: 0;
-            line-height: 1.6;
-        }
+button {
+    width: 100%;
+    margin-top: 25px;
+    padding: 15px;
+    background: #0875d1;
+    color: white;
+    border: none;
+    border-radius: 8px;
+    font-size: 17px;
+    font-weight: bold;
+    cursor: pointer;
+}
 
-        .registration-container {
-            width: 100%;
-            max-width: 850px;
-            margin: 32px auto;
-            padding: 0 20px;
-        }
+button:hover {
+    background: #075ba5;
+}
 
-        .registration-card {
-            width: 100%;
-            padding: 32px;
-            background: #fff;
-            border: 1px solid #dce8f5;
-            border-top: 5px solid #0878e8;
-            border-radius: 18px;
-            box-shadow: 0 12px 35px rgba(15, 65, 120, 0.09);
-        }
+.message {
+    padding: 15px;
+    margin-bottom: 20px;
+    background: #e8f4ff;
+    border-radius: 8px;
+    color: #123d75;
+}
 
-        .registration-card h2 {
-            margin: 0 0 12px;
-            color: #075bb5;
-            font-size: 28px;
-        }
+.camp-info {
+    background: #e8f4ff;
+    padding: 18px;
+    border-radius: 10px;
+    margin-bottom: 20px;
+}
 
-        .registration-description {
-            margin: 0 0 26px;
-            color: #52657c;
-            line-height: 1.7;
-        }
+.token-box {
+    background: #e8ffe8;
+    padding: 25px;
+    margin-top: 20px;
+    border-radius: 10px;
+    text-align: center;
+}
 
-        .registration-form {
-            display: grid;
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 22px 20px;
-            width: 100%;
-        }
+.token-number {
+    font-size: 50px;
+    font-weight: bold;
+    color: #08753c;
+}
 
-        .form-group {
-            width: 100%;
-            min-width: 0;
-        }
-
-        .form-group.full-width {
-            grid-column: 1 / -1;
-        }
-
-        .form-group label {
-            display: block;
-            margin-bottom: 9px;
-            color: #183153;
-            font-size: 15px;
-            font-weight: 700;
-        }
-
-        .form-group input,
-        .form-group select {
-            display: block;
-            width: 100%;
-            max-width: 100%;
-            min-width: 0;
-            min-height: 49px;
-            padding: 12px 14px;
-            border: 1px solid #a9bfd6;
-            border-radius: 10px;
-            background: #fff;
-            color: #183153;
-            font-family: inherit;
-            font-size: 16px;
-            opacity: 1;
-        }
-
-        .form-group input::placeholder {
-            color: #78899e;
-            opacity: 1;
-        }
-
-        .form-group input:focus,
-        .form-group select:focus {
-            outline: 2px solid #b8dcff;
-            border-color: #0878e8;
-        }
-
-        .registration-submit {
-            display: block;
-            width: 100%;
-            min-height: 52px;
-            padding: 14px 18px;
-            border: none;
-            border-radius: 10px;
-            background: linear-gradient(120deg, #0878e8, #075bb5);
-            color: #fff;
-            font-family: inherit;
-            font-size: 16px;
-            font-weight: 700;
-            cursor: pointer;
-        }
-
-        .registration-submit:hover {
-            background: #064d96;
-        }
-
-        .registration-message {
-            margin-bottom: 22px;
-            padding: 15px 18px;
-            border: 1px solid #f1d49a;
-            border-radius: 10px;
-            background: #fff4df;
-            color: #805600;
-            line-height: 1.6;
-        }
-
-        .registration-message.success {
-            border-color: #b8e9cc;
-            background: #e5f7ed;
-            color: #087443;
-        }
-
-        .token-display {
-            margin-top: 22px;
-            padding: 28px 20px;
-            border: 2px dashed #0878e8;
-            border-radius: 16px;
-            background: linear-gradient(135deg, #eaf4ff, #f2fbff);
-            text-align: center;
-        }
-
-        .token-display h3 {
-            margin: 0 0 10px;
-            color: #183153;
-        }
-
-        .token-number {
-            display: block;
-            margin: 12px 0;
-            color: #075bb5;
-            font-size: 54px;
-            font-weight: 800;
-        }
-
-        .token-display p {
-            color: #52657c;
-            line-height: 1.6;
-        }
-
-        .registration-links {
-            display: flex;
-            flex-wrap: wrap;
-            justify-content: center;
-            gap: 12px;
-            margin-top: 24px;
-        }
-
-        .registration-links a {
-            display: inline-block;
-            padding: 12px 16px;
-            border-radius: 9px;
-            background: #e8f3ff;
-            color: #075bb5;
-            font-weight: 700;
-            text-decoration: none;
-        }
-
-        .registration-links a:hover {
-            background: #d4e9ff;
-        }
-
-        .no-camps {
-            padding: 20px;
-            border-radius: 12px;
-            background: #f4f8fc;
-            color: #52657c;
-            line-height: 1.7;
-        }
-
-        .no-camps a {
-            color: #075bb5;
-        }
-
-        .registration-footer {
-            padding: 20px;
-            color: #52657c;
-            text-align: center;
-        }
-
-        @media (max-width: 600px) {
-            .registration-hero {
-                padding: 30px 16px;
-            }
-
-            .registration-container {
-                margin: 20px auto;
-                padding: 0 12px;
-            }
-
-            .registration-card {
-                padding: 23px 17px;
-                border-radius: 14px;
-            }
-
-            .registration-card h2 {
-                font-size: 24px;
-            }
-
-            .registration-form {
-                grid-template-columns: minmax(0, 1fr);
-                gap: 18px;
-            }
-
-            .form-group.full-width {
-                grid-column: auto;
-            }
-
-            .token-number {
-                font-size: 42px;
-            }
-
-            .registration-links {
-                flex-direction: column;
-            }
-
-            .registration-links a {
-                text-align: center;
-            }
-        }
-    </style>
+@media(max-width:600px) {
+    .container {
+        padding: 20px;
+    }
+}
+</style>
 </head>
 
-<body class="registration-page">
+<body>
 
-<header>
-    <h2>♥ Smart Community Health Camp</h2>
-    <nav>
-        <a href="index.php">Home</a>
-        <a href="camp-details.php">Camp Details</a>
-        <a href="register.php">Register</a>
-        <a href="login.php">Login</a>
-    </nav>
-</header>
+<div class="container">
 
-<section class="registration-hero">
-    <h1>Patient Registration</h1>
-    <p>Register for a community health camp and receive your queue token.</p>
-</section>
+<h1>Register for a Health Camp</h1>
 
-<main class="registration-container">
-    <section class="registration-card">
+<p>Enter the patient's details below. Fields marked with * are required.</p>
 
-        <?php if ($success): ?>
+<?php if (!empty($message)): ?>
+    <div class="message">
+        <?php echo htmlspecialchars($message); ?>
+    </div>
+<?php endif; ?>
 
-            <div class="registration-message success" role="status">
-                <strong>✓ <?= htmlspecialchars($message, ENT_QUOTES, "UTF-8") ?></strong>
-            </div>
+<?php if ($tokenNumber !== null && $message === "Registration successful!"): ?>
 
-            <div class="token-display">
-                <h3>Your Registration Token</h3>
-                <p>Please keep this number for your health camp visit.</p>
+    <div class="token-box">
+        <h2>Registration Successful!</h2>
 
-                <span class="token-number">
-                    <?= (int) $token ?>
-                </span>
+        <p>Your Token Number</p>
 
-                <p>Show this token to the camp staff when your turn arrives.</p>
-            </div>
+        <div class="token-number">
+            <?php echo htmlspecialchars((string)$tokenNumber); ?>
+        </div>
 
-            <div class="registration-links">
-                <a href="queue-status.php">Check Queue Status</a>
-                <a href="camp-details.php">View Health Camps</a>
-                <a href="index.php">Back to Home</a>
-            </div>
+        <p>Registration Type:
+            <strong>
+                <?php echo htmlspecialchars($registrationType); ?>
+            </strong>
+        </p>
+
+        <p>Please wait for your turn.</p>
+    </div>
+
+<?php else: ?>
+
+    <?php if ($isOnSpot && $selectedCamp): ?>
+
+        <div class="camp-info">
+            <h2><?php echo htmlspecialchars($selectedCamp['camp_name']); ?></h2>
+
+            <p>
+                <strong>Location:</strong>
+                <?php echo htmlspecialchars($selectedCamp['location']); ?>
+            </p>
+
+            <p>
+                <strong>Date:</strong>
+                <?php echo htmlspecialchars($selectedCamp['camp_date']); ?>
+            </p>
+
+            <p>
+                <strong>Registration Type:</strong>
+                On-Spot Registration
+            </p>
+        </div>
+
+    <?php endif; ?>
+
+    <form method="POST">
+
+        <label>Patient Full Name *</label>
+
+        <input type="text"
+               name="patient_name"
+               placeholder="Enter patient's full name"
+               required>
+
+        <label>Age *</label>
+
+        <input type="number"
+               name="age"
+               placeholder="Enter age"
+               min="1"
+               max="120"
+               required>
+
+        <label>Gender *</label>
+
+        <select name="gender" required>
+            <option value="">Select gender</option>
+            <option value="Male">Male</option>
+            <option value="Female">Female</option>
+            <option value="Other">Other</option>
+        </select>
+
+        <label>Phone Number *</label>
+
+        <input type="tel"
+               name="phone"
+               placeholder="Enter phone number"
+               required>
+
+        <?php if ($isOnSpot && $selectedCamp): ?>
+
+            <input type="hidden"
+                   name="camp_id"
+                   value="<?php echo $selectedCampId; ?>">
 
         <?php else: ?>
 
-            <h2>Register for a Health Camp</h2>
+            <label>Select Health Camp *</label>
 
-            <p class="registration-description">
-                Enter the patient's details below. Fields marked with *
-                are required.
-            </p>
+            <select name="camp_id" required>
 
-            <?php if ($message !== ""): ?>
-                <div class="registration-message" role="alert">
-                    <?= htmlspecialchars($message, ENT_QUOTES, "UTF-8") ?>
-                </div>
-            <?php endif; ?>
+                <option value="">Choose a camp</option>
 
-            <?php if (count($camps) > 0): ?>
+                <?php foreach ($camps as $camp): ?>
 
-                <form
-                    class="registration-form"
-                    method="post"
-                    action="register.php"
-                >
+                    <option value="<?php echo $camp['camp_id']; ?>">
 
-                    <div class="form-group full-width">
-                        <label for="full_name">Patient Full Name *</label>
-                        <input
-                            type="text"
-                            id="full_name"
-                            name="full_name"
-                            maxlength="100"
-                            autocomplete="name"
-                            placeholder="Enter patient's full name"
-                            required
-                        >
-                    </div>
+                        <?php
+                        echo htmlspecialchars(
+                            $camp['camp_name'] . " - " .
+                            $camp['location'] . " - " .
+                            $camp['camp_date']
+                        );
+                        ?>
 
-                    <div class="form-group">
-                        <label for="age">Age *</label>
-                        <input
-                            type="number"
-                            id="age"
-                            name="age"
-                            min="0"
-                            max="120"
-                            placeholder="Enter age"
-                            required
-                        >
-                    </div>
+                    </option>
 
-                    <div class="form-group">
-                        <label for="gender">Gender *</label>
-                        <select id="gender" name="gender" required>
-                            <option value="">Select gender</option>
-                            <option value="Female">Female</option>
-                            <option value="Male">Male</option>
-                            <option value="Other">Other</option>
-                        </select>
-                    </div>
+                <?php endforeach; ?>
 
-                    <div class="form-group full-width">
-                        <label for="phone">Phone Number *</label>
-                        <input
-                            type="tel"
-                            id="phone"
-                            name="phone"
-                            maxlength="20"
-                            autocomplete="tel"
-                            placeholder="Enter phone number"
-                            required
-                        >
-                    </div>
-
-                    <div class="form-group full-width">
-                        <label for="camp_id">Select Health Camp *</label>
-                        <select id="camp_id" name="camp_id" required>
-                            <option value="">Choose a camp</option>
-
-                            <?php foreach ($camps as $camp): ?>
-                                <option
-                                    value="<?= (int) $camp["camp_id"] ?>"
-                                    <?= $selectedCampId === (int) $camp["camp_id"] ? "selected" : "" ?>
-                                >
-                                    <?= htmlspecialchars($camp["camp_name"], ENT_QUOTES, "UTF-8") ?>
-                                    — <?= htmlspecialchars($camp["location"], ENT_QUOTES, "UTF-8") ?>
-                                    (<?= htmlspecialchars($camp["camp_date"], ENT_QUOTES, "UTF-8") ?>)
-                                </option>
-                            <?php endforeach; ?>
-                        </select>
-                    </div>
-
-                    <div class="form-group full-width">
-                        <label for="registration_type">Registration Type *</label>
-                        <select
-                            id="registration_type"
-                            name="registration_type"
-                            required
-                        >
-                            <option value="Online">Online Registration</option>
-                            <option value="On-Spot">On-Spot Registration</option>
-                        </select>
-                    </div>
-
-                    <div class="form-group full-width">
-                        <button class="registration-submit" type="submit">
-                            Register and Get Token →
-                        </button>
-                    </div>
-
-                </form>
-
-            <?php else: ?>
-
-                <div class="no-camps">
-                    <strong>No camps are available for registration.</strong>
-                    <p>Please check the camp dates or contact the camp team.</p>
-                    <a href="camp-details.php">View Camp Details</a>
-                </div>
-
-            <?php endif; ?>
+            </select>
 
         <?php endif; ?>
 
-    </section>
-</main>
+        <label>Registration Type</label>
 
-<footer class="registration-footer">
-    <p>Smart Community Health Camp Monitoring System</p>
-</footer>
+        <input type="text"
+               value="<?php echo $isOnSpot ? 'On-Spot Registration' : 'Online Registration'; ?>"
+               readonly>
+
+        <button type="submit">
+            Register and Get Token →
+        </button>
+
+    </form>
+
+<?php endif; ?>
+
+</div>
 
 </body>
 </html>

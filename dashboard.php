@@ -221,6 +221,10 @@ function h($value) {
                 <h3> Volunteer List</h3>
                 <p>View volunteer information.</p>
             </a>
+            <a class="dashboard-link" href="onsite-qr.php">
+    <h3>On-Spot Registration QR Codes</h3>
+    <p>Open camp-specific QR codes for on-spot patient registration.</p>
+</a>
         </section>
 
     <?php elseif ($role === "Doctor"): ?>
@@ -251,6 +255,10 @@ function h($value) {
                 <h3> Volunteer List</h3>
                 <p>View volunteer information.</p>
             </a>
+            <a class="dashboard-link" href="onsite-qr.php">
+    <h3>On-Spot Registration QR Codes</h3>
+    <p>Open camp-specific QR codes for on-spot patient registration.</p>
+</a>
         </section>
 
     <?php else: ?>

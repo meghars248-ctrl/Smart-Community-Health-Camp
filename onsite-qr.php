@@ -123,7 +123,7 @@ $camps = $stmt->fetchAll(PDO::FETCH_ASSOC);
                 <?php
                 // Registration URL for the selected camp
                 $registrationURL =
-                    "http://localhost/health-camp/register.php?camp_id=" .
+                    "http://10.108.176.107/health-camp/register.php?camp_id=" .
                     urlencode($camp['camp_id']) .
                     "&type=On-Spot";
 

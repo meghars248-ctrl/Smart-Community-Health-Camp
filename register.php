@@ -92,7 +92,7 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && empty($message)) {
 
             $patientStmt = $pdo->prepare("
                 INSERT INTO patients
-                (patient_name, age, gender, phone)
+                (full_name, age, gender, phone)
                 VALUES (?, ?, ?, ?)
             ");
 

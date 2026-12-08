@@ -1,3 +1,4 @@
+
 <?php
 require_once "database.php";
 
@@ -39,12 +40,6 @@ $camps = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
         .qr-card h2 {
             color: #1769aa;
-        }
-
-        .qr-card img {
-            width: 250px;
-            height: 250px;
-            margin: 15px auto;
         }
 
         .qr-card button {
@@ -92,8 +87,8 @@ $camps = $stmt->fetchAll(PDO::FETCH_ASSOC);
     <h1>On-Spot Registration QR Codes</h1>
 
     <p>
-        Admin and volunteers can use these QR codes to register patients
-        for individual health camps.
+        Admin and volunteers can use this page to open
+the on-spot registration form for individual health camps.
     </p>
 
     <?php if (empty($camps)): ?>
@@ -126,17 +121,7 @@ $camps = $stmt->fetchAll(PDO::FETCH_ASSOC);
                     "http://10.108.176.107/health-camp/register.php?camp_id=" .
                     urlencode($camp['camp_id']) .
                     "&type=On-Spot";
-
-                // QR code URL
-                $qrURL =
-                    "https://api.qrserver.com/v1/create-qr-code/?size=250x250&data=" .
-                    urlencode($registrationURL);
                 ?>
-
-                <img
-                    src="<?php echo htmlspecialchars($qrURL); ?>"
-                    alt="QR Code for <?php echo htmlspecialchars($camp['camp_name']); ?>"
-                >
 
                 <p>
                     <a
@@ -149,8 +134,8 @@ $camps = $stmt->fetchAll(PDO::FETCH_ASSOC);
                 </p>
 
                 <button onclick="window.print()">
-                    Print QR Code
-                </button>
+    Print Camp Details
+</button>
 
             </div>
 

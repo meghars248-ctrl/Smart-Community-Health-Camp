@@ -1,9 +1,9 @@
 
 <?php
-$host = "localhost";
-$dbname = "health_camp_db";
-$username = "root";
-$password = "";
+$host = "sql111.infinityfree.com";
+$dbname = "if0_43561916_healthcamp";
+$username = "if0_43561916";
+$password = "GwIgH0aHFpbaI4";
 
 try {
     $pdo = new PDO(

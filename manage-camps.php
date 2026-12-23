@@ -1,769 +1,449 @@
+
 <?php
-session_start();
-require_once "database.php";
+require_once __DIR__ . '/includes/lib.php';
 
-$message = "";
-$messageType = "success";
+need_role(['Admin']);
 
-function e($value) {
-    return htmlspecialchars((string)$value, ENT_QUOTES, "UTF-8");
-}
+$error = '';
+$success = '';
 
-// Admin protection
-if (
-    !isset($_SESSION["user_id"]) ||
-    !isset($_SESSION["role"]) ||
-    strcasecmp($_SESSION["role"], "Admin") !== 0
-) {
-    header("Location: login.php");
+function redirect_camps(string $message): void {
+    header('Location: manage-camps.php?message=' . urlencode($message));
     exit;
 }
 
-// Handle all camp operations on this page
-if ($_SERVER["REQUEST_METHOD"] === "POST") {
+function valid_camp_date(string $date): bool {
+    $d = DateTime::createFromFormat('!Y-m-d', $date);
+    return $d && $d->format('Y-m-d') === $date;
+}
 
-    $action = $_POST["action"] ?? "";
+function valid_camp_time(string $time): bool {
+    return (bool) preg_match('/^(?:[01]\d|2[0-3]):[0-5]\d$/', $time);
+}
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     try {
+        need_csrf();
 
-        // ADD CAMP
-        if ($action === "add_camp") {
+        $action = $_POST['action'] ?? '';
 
-            $campName   = trim($_POST["camp_name"] ?? "");
-            $location   = trim($_POST["location"] ?? "");
-            $campDate   = trim($_POST["camp_date"] ?? "");
-            $startTime  = trim($_POST["start_time"] ?? "");
-            $endTime    = trim($_POST["end_time"] ?? "");
-            $organizer  = trim($_POST["organizer"] ?? "");
-            $description = trim($_POST["description"] ?? "");
+        if ($action === 'add_camp' || $action === 'edit_camp') {
+            $name = trim($_POST['camp_name'] ?? '');
+            $location = trim($_POST['location'] ?? '');
+            $date = trim($_POST['camp_date'] ?? '');
+            $start = trim($_POST['start_time'] ?? '');
+            $end = trim($_POST['end_time'] ?? '');
+            $organizer = trim($_POST['organizer'] ?? '');
+            $description = trim($_POST['description'] ?? '');
 
             if (
-                $campName === "" ||
-                $location === "" ||
-                $campDate === "" ||
-                $startTime === "" ||
-                $endTime === "" ||
-                $organizer === ""
+                $name === '' || $location === '' ||
+                $organizer === '' || !valid_camp_date($date) ||
+                !valid_camp_time($start) || !valid_camp_time($end)
             ) {
-                throw new RuntimeException("Please fill in all required fields.");
+                throw new RuntimeException('Please enter valid camp details.');
             }
 
-            if ($endTime <= $startTime) {
-                throw new RuntimeException(
-                    "End time must be later than start time."
+            if ($end <= $start) {
+                throw new RuntimeException('End time must be later than start time.');
+            }
+
+            if ($action === 'add_camp') {
+                $stmt = $pdo->prepare(
+                    "INSERT INTO health_camps
+                    (camp_name, location, camp_date, start_time, end_time,
+                     organizer, description, status)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'Planned')"
                 );
+
+                $stmt->execute([
+                    $name, $location, $date, $start, $end,
+                    $organizer, $description
+                ]);
+
+                redirect_camps('Camp added successfully.');
             }
 
-            $stmt = $pdo->prepare("
-                INSERT INTO health_camps
-                (
-                    camp_name,
-                    location,
-                    camp_date,
-                    start_time,
-                    end_time,
-                    organizer,
-                    description,
-                    status
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, 'Planned')
-            ");
+            $campId = filter_var(
+                $_POST['camp_id'] ?? null,
+                FILTER_VALIDATE_INT
+            );
+
+            if (!$campId || $campId < 1) {
+                throw new RuntimeException('Invalid camp ID.');
+            }
+
+            $stmt = $pdo->prepare(
+                "UPDATE health_camps
+                 SET camp_name = ?, location = ?, camp_date = ?,
+                     start_time = ?, end_time = ?, organizer = ?,
+                     description = ?
+                 WHERE camp_id = ?"
+            );
 
             $stmt->execute([
-                $campName,
-                $location,
-                $campDate,
-                $startTime,
-                $endTime,
-                $organizer,
-                $description
+                $name, $location, $date, $start, $end,
+                $organizer, $description, $campId
             ]);
 
-            header("Location: manage-camps.php?added=1");
-            exit;
+            redirect_camps('Camp updated successfully.');
         }
 
-        // EDIT CAMP
-        if ($action === "edit_camp") {
+        if ($action === 'update_status') {
+            $campId = filter_var(
+                $_POST['camp_id'] ?? null,
+                FILTER_VALIDATE_INT
+            );
+            $status = $_POST['status'] ?? '';
 
-            $campId     = (int)($_POST["camp_id"] ?? 0);
-            $campName   = trim($_POST["camp_name"] ?? "");
-            $location   = trim($_POST["location"] ?? "");
-            $campDate   = trim($_POST["camp_date"] ?? "");
-            $startTime  = trim($_POST["start_time"] ?? "");
-            $endTime    = trim($_POST["end_time"] ?? "");
-            $organizer  = trim($_POST["organizer"] ?? "");
-            $description = trim($_POST["description"] ?? "");
-
-            if ($campId <= 0) {
-                throw new RuntimeException("Invalid camp ID.");
+            if (!$campId || $campId < 1 ||
+                !in_array($status, ['Planned', 'Active', 'Completed'], true)) {
+                throw new RuntimeException('Invalid camp status details.');
             }
 
-            if (
-                $campName === "" ||
-                $location === "" ||
-                $campDate === "" ||
-                $startTime === "" ||
-                $endTime === "" ||
-                $organizer === ""
-            ) {
-                throw new RuntimeException("Please fill in all required fields.");
-            }
-
-            if ($endTime <= $startTime) {
-                throw new RuntimeException(
-                    "End time must be later than start time."
-                );
-            }
-
-            $stmt = $pdo->prepare("
-                UPDATE health_camps
-                SET camp_name = ?,
-                    location = ?,
-                    camp_date = ?,
-                    start_time = ?,
-                    end_time = ?,
-                    organizer = ?,
-                    description = ?
-                WHERE camp_id = ?
-            ");
-
-            $stmt->execute([
-                $campName,
-                $location,
-                $campDate,
-                $startTime,
-                $endTime,
-                $organizer,
-                $description,
-                $campId
-            ]);
-
-            header("Location: manage-camps.php?edited=1");
-            exit;
-        }
-
-        // DELETE CAMP
-        if ($action === "delete_camp") {
-
-            $campId = (int)($_POST["camp_id"] ?? 0);
-
-            if ($campId <= 0) {
-                throw new RuntimeException("Invalid camp ID.");
-            }
-
-            $stmt = $pdo->prepare("
-                DELETE FROM health_camps
-                WHERE camp_id = ?
-            ");
-
-            $stmt->execute([$campId]);
-
-            header("Location: manage-camps.php?deleted=1");
-            exit;
-        }
-
-        // UPDATE CAMP STATUS
-        if ($action === "update_status") {
-
-            $campId = (int)($_POST["camp_id"] ?? 0);
-            $status = $_POST["status"] ?? "";
-
-            if (
-                $campId <= 0 ||
-                !in_array($status, ["Planned", "Active", "Completed"], true)
-            ) {
-                throw new RuntimeException("Invalid camp or status.");
-            }
-
-            $stmt = $pdo->prepare("
-                UPDATE health_camps
-                SET status = ?
-                WHERE camp_id = ?
-            ");
-
+            $stmt = $pdo->prepare(
+                "UPDATE health_camps SET status = ? WHERE camp_id = ?"
+            );
             $stmt->execute([$status, $campId]);
 
-            header("Location: manage-camps.php?updated=1");
-            exit;
+            redirect_camps('Camp status updated.');
         }
 
-        throw new RuntimeException("Invalid request.");
+        if ($action === 'delete_camp') {
+            $campId = filter_var(
+                $_POST['camp_id'] ?? null,
+                FILTER_VALIDATE_INT
+            );
 
-    } catch (PDOException $error) {
+            if (!$campId || $campId < 1) {
+                throw new RuntimeException('Invalid camp ID.');
+            }
 
-        $message = "Database operation failed. This camp may have patient registrations linked to it.";
-        $messageType = "error";
+            $pdo->beginTransaction();
 
-    } catch (Throwable $error) {
+            // Lock the camp row while checking its registrations.
+            $stmt = $pdo->prepare(
+                "SELECT camp_id FROM health_camps
+                 WHERE camp_id = ? FOR UPDATE"
+            );
+            $stmt->execute([$campId]);
 
-        $message = $error->getMessage();
-        $messageType = "error";
+            if (!$stmt->fetch()) {
+                $pdo->rollBack();
+                throw new RuntimeException('Camp not found.');
+            }
+
+            $stmt = $pdo->prepare(
+                "SELECT COUNT(*) FROM registrations WHERE camp_id = ?"
+            );
+            $stmt->execute([$campId]);
+
+            if ((int)$stmt->fetchColumn() > 0) {
+                $pdo->rollBack();
+                throw new RuntimeException(
+                    'This camp cannot be deleted because patient registrations are linked to it.'
+                );
+            }
+
+            $stmt = $pdo->prepare(
+                "DELETE FROM health_camps WHERE camp_id = ?"
+            );
+            $stmt->execute([$campId]);
+
+            $pdo->commit();
+
+            redirect_camps('Camp deleted successfully.');
+        }
+
+        throw new RuntimeException('Unknown action.');
+
+    } catch (Throwable $ex) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+
+        if ($ex instanceof PDOException) {
+            error_log($ex->getMessage());
+            $error = 'A database error occurred. Please check the camp details.';
+        } else {
+            $error = $ex->getMessage();
+        }
     }
 }
 
-// Success messages
-if (isset($_GET["added"])) {
-    $message = "Health camp added successfully!";
+$message = $_GET['message'] ?? '';
+
+try {
+    $stmt = $pdo->query(
+        "SELECT * FROM health_camps ORDER BY camp_date DESC, camp_id DESC"
+    );
+    $camps = $stmt->fetchAll(PDO::FETCH_ASSOC);
+} catch (PDOException $ex) {
+    error_log($ex->getMessage());
+    $camps = [];
+    $error = 'Unable to load health camps.';
 }
 
-if (isset($_GET["edited"])) {
-    $message = "Health camp updated successfully!";
+$editCamp = null;
+$editId = filter_input(INPUT_GET, 'edit', FILTER_VALIDATE_INT);
+
+if ($editId) {
+    foreach ($camps as $camp) {
+        if ((int)$camp['camp_id'] === $editId) {
+            $editCamp = $camp;
+            break;
+        }
+    }
 }
-
-if (isset($_GET["deleted"])) {
-    $message = "Health camp deleted successfully!";
-}
-
-if (isset($_GET["updated"])) {
-    $message = "Camp status updated successfully!";
-}
-
-// Retrieve camps
-$stmt = $pdo->query("
-    SELECT *
-    FROM health_camps
-    ORDER BY camp_date DESC, camp_id DESC
-");
-
-$camps = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-// Which camp is currently being edited?
-$editId = isset($_GET["edit"]) ? (int)$_GET["edit"] : 0;
-
 ?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-
-<title>Health Camp Management</title>
-
-<link rel="stylesheet" href="css/style.css">
-
+<title>Manage Health Camps</title>
 <style>
-* {
-    box-sizing: border-box;
-}
-
+* { box-sizing: border-box; }
 body {
     margin: 0;
     font-family: Arial, sans-serif;
-    background: #eef5fb;
-    color: #23344d;
+    background: #f3f7fc;
+    color: #203047;
 }
-
-.page-header {
-    background: linear-gradient(120deg, #075bbb, #0878e8);
+header {
+    background: #075da8;
     color: white;
-    padding: 25px 6%;
+    padding: 20px;
 }
-
-.page-header h1 {
-    margin: 0 0 10px;
-}
-
-.top-nav {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 20px;
-    margin-top: 20px;
-}
-
-.top-nav a {
+header h2 { margin: 0; }
+nav { margin-top: 12px; }
+nav a {
     color: white;
     text-decoration: none;
-    font-weight: bold;
+    margin-right: 16px;
 }
-
 .container {
-    max-width: 1150px;
-    margin: 30px auto;
-    padding: 0 18px;
+    width: min(1100px, 94%);
+    margin: 25px auto;
 }
-
 .panel {
     background: white;
-    padding: 25px;
-    margin-bottom: 25px;
-    border-radius: 15px;
-    box-shadow: 0 5px 20px rgba(30,70,120,.08);
+    padding: 22px;
+    border-radius: 12px;
+    margin-bottom: 22px;
+    box-shadow: 0 2px 10px #0000000d;
 }
-
-.panel h2 {
-    color: #075bbb;
-    margin-top: 0;
-}
-
-.form-grid {
+h3 { color: #075da8; margin-top: 0; }
+.grid {
     display: grid;
-    grid-template-columns: repeat(2, minmax(0,1fr));
-    gap: 18px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 14px;
 }
-
-.field {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-}
-
-.field.full {
-    grid-column: 1 / -1;
-}
-
-label {
-    font-weight: bold;
-}
-
-input, textarea, select {
+input, select, textarea {
     width: 100%;
-    padding: 12px;
-    border: 1px solid #cbd8e6;
-    border-radius: 8px;
-    font-size: 15px;
+    padding: 11px;
+    margin-top: 6px;
+    border: 1px solid #cbd5e1;
+    border-radius: 7px;
+    font: inherit;
 }
-
-textarea {
-    min-height: 100px;
-    resize: vertical;
-}
-
-.btn {
+textarea { min-height: 85px; resize: vertical; }
+.field { margin-bottom: 12px; }
+button, .btn {
     display: inline-block;
-    padding: 11px 16px;
-    border: none;
-    border-radius: 8px;
-    background: #0878e8;
+    border: 0;
+    border-radius: 7px;
+    padding: 10px 15px;
+    background: #0875ca;
     color: white;
-    font-weight: bold;
     text-decoration: none;
     cursor: pointer;
+    font: inherit;
 }
-
-.btn:hover {
-    background: #075bbb;
-}
-
-.btn-secondary {
-    background: #52657d;
-}
-
-.btn-danger {
-    background: #d94152;
-}
-
-.btn-success {
-    background: #168348;
-}
-
-.message {
-    padding: 14px;
-    margin-bottom: 20px;
-    border-radius: 8px;
-}
-
+.danger { background: #c62828; }
+.secondary { background: #64748b; }
 .success {
-    background: #dff7e8;
-    color: #17683b;
+    background: #e7f7ec;
+    color: #176534;
+    padding: 12px;
+    border-radius: 7px;
+    margin-bottom: 15px;
 }
-
 .error {
-    background: #ffe3e7;
-    color: #9b2435;
+    background: #ffeded;
+    color: #a51f1f;
+    padding: 12px;
+    border-radius: 7px;
+    margin-bottom: 15px;
 }
-
-.camp-card {
-    border: 1px solid #e0e9f2;
-    border-top: 4px solid #0878e8;
-    border-radius: 12px;
-    padding: 22px;
-    margin-top: 18px;
-    background: white;
+.camp {
+    border: 1px solid #dbe5f0;
+    border-radius: 10px;
+    padding: 17px;
+    margin: 14px 0;
 }
-
-.camp-card h3 {
-    color: #075bbb;
-    margin-top: 0;
-}
-
-.camp-details p {
-    margin: 9px 0;
-    overflow-wrap: anywhere;
-}
-
-.camp-actions {
+.camp h4 { margin: 0 0 10px; color: #075da8; }
+.camp p { margin: 7px 0; }
+.actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
-    margin-top: 18px;
+    gap: 9px;
+    margin-top: 14px;
 }
-
-.status-form {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 10px;
-    margin-top: 18px;
-}
-
-.status-form select {
-    width: auto;
-    min-width: 140px;
-}
-
-.edit-panel {
-    background: #f2f8ff;
-    border: 1px solid #b7d9f8;
-    border-radius: 12px;
-    padding: 20px;
-    margin-top: 20px;
-}
-
-.empty {
-    padding: 20px;
-    background: #f5f9fd;
-    border-radius: 8px;
-}
-
-@media(max-width:650px) {
-    .form-grid {
-        grid-template-columns: 1fr;
-    }
-
-    .field.full {
-        grid-column: auto;
-    }
-
-    .panel {
-        padding: 18px;
-    }
-
-    .camp-actions {
-        flex-direction: column;
-    }
-
-    .camp-actions .btn,
-    .camp-actions form,
-    .camp-actions form button {
-        width: 100%;
-    }
-
-    .status-form {
-        align-items: stretch;
-        flex-direction: column;
-    }
-
-    .status-form select {
-        width: 100%;
-    }
+.actions form { display: inline-flex; gap: 7px; flex-wrap: wrap; }
+.actions select { width: auto; margin: 0; }
+@media (max-width: 650px) {
+    .grid { grid-template-columns: 1fr; }
+    .actions form { width: 100%; }
+    .actions select { flex: 1; min-width: 120px; }
 }
 </style>
 </head>
-
 <body>
 
-<header class="page-header">
-
-    <h1>Health Camp Management</h1>
-
-    <p>Add, edit, delete and manage health camps in one page.</p>
-
-    <nav class="top-nav">
-        <a href="index.php">Home</a>
+<header>
+    <h2>Manage Health Camps</h2>
+    <nav>
         <a href="dashboard.php">Dashboard</a>
         <a href="camp-details.php">Camp Details</a>
-        <a href="register.php">Patient Registration</a>
-        <a href="manage-queue.php">Patient Queue</a>
         <a href="logout.php">Logout</a>
     </nav>
-
 </header>
 
 <main class="container">
 
-<?php if ($message !== ""): ?>
-    <div class="message <?= e($messageType) ?>">
-        <?= e($message) ?>
-    </div>
+<?php if ($message !== ''): ?>
+    <div class="success"><?= e($message) ?></div>
 <?php endif; ?>
+
+<?php if ($error !== ''): ?>
+    <div class="error"><?= e($error) ?></div>
+<?php endif; ?>
+
 <section class="panel">
+    <h3><?= $editCamp ? 'Edit Health Camp' : 'Add New Health Camp' ?></h3>
 
-    <h2>＋ Add a New Health Camp</h2>
+    <form method="POST">
+        <input type="hidden" name="csrf" value="<?= e(csrf()) ?>">
+        <input type="hidden" name="action"
+               value="<?= $editCamp ? 'edit_camp' : 'add_camp' ?>">
 
-    <p>Fill in the health camp information below.</p>
+        <?php if ($editCamp): ?>
+            <input type="hidden" name="camp_id"
+                   value="<?= (int)$editCamp['camp_id'] ?>">
+        <?php endif; ?>
 
-    <form method="post" action="manage-camps.php">
-
-        <input type="hidden" name="action" value="add_camp">
-
-        <div class="form-grid">
-
+        <div class="grid">
             <div class="field">
-                <label>Camp Name *</label>
-                <input type="text" name="camp_name" required maxlength="150">
-            </div>
-
-            <div class="field">
-                <label>Location *</label>
-                <input type="text" name="location" required maxlength="255">
+                <label>Camp Name</label>
+                <input name="camp_name" required
+                       value="<?= e($editCamp['camp_name'] ?? '') ?>">
             </div>
 
             <div class="field">
-                <label>Camp Date *</label>
-                <input type="date" name="camp_date" required>
+                <label>Location</label>
+                <input name="location" required
+                       value="<?= e($editCamp['location'] ?? '') ?>">
             </div>
 
             <div class="field">
-                <label>Organizer *</label>
-                <input type="text" name="organizer" required maxlength="150">
+                <label>Camp Date</label>
+                <input type="date" name="camp_date" required
+                       value="<?= e($editCamp['camp_date'] ?? '') ?>">
             </div>
 
             <div class="field">
-                <label>Start Time *</label>
-                <input type="time" name="start_time" required>
+                <label>Organizer</label>
+                <input name="organizer" required
+                       value="<?= e($editCamp['organizer'] ?? '') ?>">
             </div>
 
             <div class="field">
-                <label>End Time *</label>
-                <input type="time" name="end_time" required>
+                <label>Start Time</label>
+                <input type="time" name="start_time" required
+                       value="<?= e(isset($editCamp['start_time']) ? substr($editCamp['start_time'], 0, 5) : '') ?>">
             </div>
 
-            <div class="field full">
-                <label>Description</label>
-                <textarea name="description"
-                          maxlength="2000"
-                          placeholder="Enter camp activities and services..."></textarea>
+            <div class="field">
+                <label>End Time</label>
+                <input type="time" name="end_time" required
+                       value="<?= e(isset($editCamp['end_time']) ? substr($editCamp['end_time'], 0, 5) : '') ?>">
             </div>
-
-            <div class="field full">
-                <button class="btn" type="submit">
-                    + Add Health Camp
-                </button>
-            </div>
-
         </div>
 
+        <div class="field">
+            <label>Description</label>
+            <textarea name="description"><?= e($editCamp['description'] ?? '') ?></textarea>
+        </div>
+
+        <button type="submit">
+            <?= $editCamp ? 'Save Changes' : 'Add Camp' ?>
+        </button>
+
+        <?php if ($editCamp): ?>
+            <a class="btn secondary" href="manage-camps.php">Cancel</a>
+        <?php endif; ?>
     </form>
-
 </section>
+
 <section class="panel">
+    <h3>Existing Health Camps</h3>
 
-    <h2>Existing Health Camps</h2>
+    <?php if (!$camps): ?>
+        <p>No health camps found.</p>
+    <?php endif; ?>
 
-    <?php if (empty($camps)): ?>
+    <?php foreach ($camps as $camp): ?>
+        <article class="camp">
+            <h4><?= e($camp['camp_name']) ?></h4>
+            <p><strong>Location:</strong> <?= e($camp['location']) ?></p>
+            <p><strong>Date:</strong> <?= e($camp['camp_date']) ?></p>
+            <p><strong>Time:</strong>
+                <?= e($camp['start_time']) ?> - <?= e($camp['end_time']) ?>
+            </p>
+            <p><strong>Organizer:</strong> <?= e($camp['organizer']) ?></p>
+            <p><strong>Description:</strong>
+                <?= e($camp['description'] ?? '') ?>
+            </p>
+            <p><strong>Status:</strong> <?= e($camp['status']) ?></p>
 
-        <p class="empty">
-            No health camps have been added yet.
-            Use the form above to create your first camp.
-        </p>
+            <div class="actions">
+                <a class="btn"
+                   href="manage-camps.php?edit=<?= (int)$camp['camp_id'] ?>">
+                    Edit
+                </a>
 
-    <?php else: ?>
-
-        <?php foreach ($camps as $camp): ?>
-
-            <article class="camp-card">
-
-                <h3><?= e($camp["camp_name"]) ?></h3>
-
-                <div class="camp-details">
-
-                    <p>
-                        <strong>Location:</strong>
-                        <?= e($camp["location"]) ?>
-                    </p>
-
-                    <p>
-                        <strong>Date:</strong>
-                        <?= e($camp["camp_date"]) ?>
-                    </p>
-
-                    <p>
-                        <strong>Time:</strong>
-                        <?= e(substr((string)$camp["start_time"], 0, 5)) ?>
-                        –
-                        <?= e(substr((string)$camp["end_time"], 0, 5)) ?>
-                    </p>
-
-                    <p>
-                        <strong>Organizer:</strong>
-                        <?= e($camp["organizer"]) ?>
-                    </p>
-
-                    <p>
-                        <strong>Status:</strong>
-                        <?= e($camp["status"]) ?>
-                    </p>
-
-                    <?php if (!empty($camp["description"])): ?>
-                        <p>
-                            <strong>Description:</strong>
-                            <?= nl2br(e($camp["description"])) ?>
-                        </p>
-                    <?php endif; ?>
-
-                </div>
-
-                <!-- UPDATE STATUS -->
-                <form method="post"
-                      action="manage-camps.php"
-                      class="status-form">
-
+                <form method="POST">
+                    <input type="hidden" name="csrf" value="<?= e(csrf()) ?>">
                     <input type="hidden" name="action" value="update_status">
+                    <input type="hidden" name="camp_id"
+                           value="<?= (int)$camp['camp_id'] ?>">
 
-                    <input type="hidden"
-                           name="camp_id"
-                           value="<?= (int)$camp["camp_id"] ?>">
-
-                    <label>Update Camp Status:</label>
-
-                    <select name="status">
-                        <?php foreach (["Planned", "Active", "Completed"] as $status): ?>
+                    <select name="status" aria-label="Camp status">
+                        <?php foreach (['Planned', 'Active', 'Completed'] as $status): ?>
                             <option value="<?= e($status) ?>"
-                                <?= $camp["status"] === $status ? "selected" : "" ?>>
+                                <?= $camp['status'] === $status ? 'selected' : '' ?>>
                                 <?= e($status) ?>
                             </option>
                         <?php endforeach; ?>
                     </select>
 
-                    <button class="btn" type="submit">
-                        Update Status
-                    </button>
-
+                    <button type="submit">Update Status</button>
                 </form>
 
-                <!-- EDIT AND DELETE BUTTONS -->
-                <div class="camp-actions">
-
-                    <a class="btn btn-secondary"
-                       href="manage-camps.php?edit=<?= (int)$camp["camp_id"] ?>">
-                        ✏ Edit Camp
-                    </a>
-
-                    <a class="btn"
-                       href="camp-details.php">
-                        View Public Camp Page
-                    </a>
-
-                    <!-- DELETE -->
-                    <form method="post"
-                          action="manage-camps.php"
-                          onsubmit="return confirm('Are you sure you want to delete this camp?');">
-
-                        <input type="hidden" name="action" value="delete_camp">
-
-                        <input type="hidden"
-                               name="camp_id"
-                               value="<?= (int)$camp["camp_id"] ?>">
-
-                        <button class="btn btn-danger" type="submit">
-                            🗑 Delete Camp
-                        </button>
-
-                    </form>
-
-                </div>
-
-                <!-- EDIT FORM ON SAME PAGE -->
-                <?php if ($editId === (int)$camp["camp_id"]): ?>
-
-                    <div class="edit-panel">
-
-                        <h3>✏ Edit Health Camp</h3>
-
-                        <form method="post" action="manage-camps.php">
-
-                            <input type="hidden" name="action" value="edit_camp">
-
-                            <input type="hidden"
-                                   name="camp_id"
-                                   value="<?= (int)$camp["camp_id"] ?>">
-
-                            <div class="form-grid">
-
-                                <div class="field">
-                                    <label>Camp Name *</label>
-                                    <input type="text"
-                                           name="camp_name"
-                                           value="<?= e($camp["camp_name"]) ?>"
-                                           required>
-                                </div>
-
-                                <div class="field">
-                                    <label>Location *</label>
-                                    <input type="text"
-                                           name="location"
-                                           value="<?= e($camp["location"]) ?>"
-                                           required>
-                                </div>
-
-                                <div class="field">
-                                    <label>Camp Date *</label>
-                                    <input type="date"
-                                           name="camp_date"
-                                           value="<?= e($camp["camp_date"]) ?>"
-                                           required>
-                                </div>
-
-                                <div class="field">
-                                    <label>Organizer *</label>
-                                    <input type="text"
-                                           name="organizer"
-                                           value="<?= e($camp["organizer"]) ?>"
-                                           required>
-                                </div>
-
-                                <div class="field">
-                                    <label>Start Time *</label>
-                                    <input type="time"
-                                           name="start_time"
-                                           value="<?= e(substr((string)$camp["start_time"], 0, 5)) ?>"
-                                           required>
-                                </div>
-
-                                <div class="field">
-                                    <label>End Time *</label>
-                                    <input type="time"
-                                           name="end_time"
-                                           value="<?= e(substr((string)$camp["end_time"], 0, 5)) ?>"
-                                           required>
-                                </div>
-
-                                <div class="field full">
-                                    <label>Description</label>
-                                    <textarea name="description"><?= e($camp["description"] ?? "") ?></textarea>
-                                </div>
-
-                                <div class="field full">
-
-                                    <button class="btn btn-success" type="submit">
-                                        Save Changes
-                                    </button>
-
-                                    <a class="btn btn-secondary"
-                                       href="manage-camps.php">
-                                        Cancel
-                                    </a>
-
-                                </div>
-
-                            </div>
-
-                        </form>
-
-                    </div>
-
-                <?php endif; ?>
-
-            </article>
-
-        <?php endforeach; ?>
-
-    <?php endif; ?>
-
+                <form method="POST"
+                      onsubmit="return confirm('Are you sure you want to delete this camp?');">
+                    <input type="hidden" name="csrf" value="<?= e(csrf()) ?>">
+                    <input type="hidden" name="action" value="delete_camp">
+                    <input type="hidden" name="camp_id"
+                           value="<?= (int)$camp['camp_id'] ?>">
+                    <button class="danger" type="submit">Delete</button>
+                </form>
+            </div>
+        </article>
+    <?php endforeach; ?>
 </section>
 
 </main>
-
 </body>
 </html>

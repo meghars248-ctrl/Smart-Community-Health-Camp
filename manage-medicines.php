@@ -1,112 +1,128 @@
 
 <?php
-require_once "database.php";
+require_once __DIR__ . '/includes/lib.php';
+need_role(['Admin']);
 
-$message = "";
-$error = "";
+$message = '';
+$error = '';
 
-// Add a new medicine or update an existing medicine's stock.
-if ($_SERVER["REQUEST_METHOD"] === "POST") {
-    $action = $_POST["action"] ?? "";
+/* Add or delete medicine */
+if ($_SERVER['REQUEST_METHOD'] === 'POST'
+    && isset($_POST['page_action'])) {
 
-    try {
-        if ($action === "add") {
-            $name = trim($_POST["medicine_name"] ?? "");
-            $quantity = filter_input(INPUT_POST, "quantity", FILTER_VALIDATE_INT);
-            $unit = trim($_POST["unit"] ?? "tablets");
-            $expiry = trim($_POST["expiry_date"] ?? "");
-            $limit = filter_input(INPUT_POST, "low_stock_limit", FILTER_VALIDATE_INT);
+    if (!hash_equals(csrf(), $_POST['csrf'] ?? '')) {
+        $error = 'Invalid request. Please reload the page.';
+    } else {
+        try {
+            $action = $_POST['page_action'];
 
-            if (
-                $name === "" ||
-                strlen($name) > 150 ||
-                $quantity === false || $quantity === null || $quantity < 0 ||
-                $unit === "" || strlen($unit) > 30 ||
-                $limit === false || $limit === null || $limit < 0
-            ) {
-                throw new InvalidArgumentException("Please enter valid medicine details.");
-            }
-
-            if ($expiry !== "") {
-                $date = DateTime::createFromFormat("!Y-m-d", $expiry);
-                if (!$date || $date->format("Y-m-d") !== $expiry) {
-                    throw new InvalidArgumentException("Please enter a valid expiry date.");
-                }
-            } else {
-                $expiry = null;
-            }
-
-            $stmt = $pdo->prepare(
-                "INSERT INTO medicines
-                 (medicine_name, quantity, unit, expiry_date, low_stock_limit)
-                 VALUES (?, ?, ?, ?, ?)"
-            );
-            $stmt->execute([$name, $quantity, $unit, $expiry, $limit]);
-
-            $message = "Medicine added successfully.";
-
-        } elseif ($action === "update") {
-            $id = filter_input(INPUT_POST, "medicine_id", FILTER_VALIDATE_INT);
-            $quantity = filter_input(INPUT_POST, "quantity", FILTER_VALIDATE_INT);
-
-            if (
-                !$id ||
-                $quantity === false || $quantity === null || $quantity < 0
-            ) {
-                throw new InvalidArgumentException("Please enter a valid stock quantity.");
-            }
-
-            $stmt = $pdo->prepare(
-                "UPDATE medicines SET quantity = ? WHERE medicine_id = ?"
-            );
-            $stmt->execute([$quantity, $id]);
-
-            if ($stmt->rowCount() === 0) {
-                $check = $pdo->prepare(
-                    "SELECT medicine_id FROM medicines WHERE medicine_id = ?"
+            if ($action === 'add') {
+                $name = trim($_POST['medicine_name'] ?? '');
+                $quantity = filter_var(
+                    $_POST['quantity'] ?? null,
+                    FILTER_VALIDATE_INT
                 );
-                $check->execute([$id]);
+                $unit = trim($_POST['unit'] ?? 'units');
+                $expiry = trim($_POST['expiry_date'] ?? '');
+                $threshold = filter_var(
+                    $_POST['low_stock_threshold'] ?? 10,
+                    FILTER_VALIDATE_INT
+                );
 
-                if (!$check->fetch()) {
-                    throw new InvalidArgumentException("Medicine record not found.");
+                if ($name === '' || $quantity === false ||
+                    $quantity < 0 || $threshold === false ||
+                    $threshold < 0 || $unit === '') {
+                    throw new RuntimeException('Enter valid medicine details.');
                 }
+
+                $expiryValue = $expiry !== '' ? $expiry : null;
+
+                $pdo->beginTransaction();
+
+                $stmt = $pdo->prepare(
+                    "INSERT INTO medicines
+                    (medicine_name, quantity, expiry_date, unit,
+                     low_stock_limit, low_stock_threshold)
+                    VALUES (?, ?, ?, ?, ?, ?)"
+                );
+
+                $stmt->execute([
+                    $name, $quantity, $expiryValue,
+                    $unit, $threshold, $threshold
+                ]);
+
+                $medicineId = (int)$pdo->lastInsertId();
+
+                $stmt = $pdo->prepare(
+                    "INSERT INTO stock_audit
+                    (medicine_id, user_id, change_qty, old_qty,
+                     new_qty, reason)
+                    VALUES (?, ?, ?, 0, ?, ?)"
+                );
+
+                $stmt->execute([
+                    $medicineId,
+                    $_SESSION['user_id'],
+                    $quantity,
+                    $quantity,
+                    'Initial stock'
+                ]);
+
+                $pdo->commit();
+                $message = 'Medicine added successfully.';
+
+            } elseif ($action === 'delete') {
+                $id = (int)($_POST['medicine_id'] ?? 0);
+
+                if ($id <= 0) {
+                    throw new RuntimeException('Invalid medicine.');
+                }
+
+                $stmt = $pdo->prepare(
+                    'DELETE FROM medicines WHERE medicine_id = ?'
+                );
+                $stmt->execute([$id]);
+
+                $message = 'Medicine deleted successfully.';
             }
 
-            $message = "Medicine stock updated successfully.";
-
-        } elseif ($action === "delete") {
-            $id = filter_input(INPUT_POST, "medicine_id", FILTER_VALIDATE_INT);
-
-            if (!$id) {
-                throw new InvalidArgumentException("Invalid medicine record.");
+        } catch (Throwable $ex) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
             }
 
-            $stmt = $pdo->prepare(
-                "DELETE FROM medicines WHERE medicine_id = ?"
-            );
-            $stmt->execute([$id]);
-
-            $message = $stmt->rowCount()
-                ? "Medicine deleted successfully."
-                : "Medicine record not found.";
+            $error = $ex instanceof RuntimeException
+                ? $ex->getMessage()
+                : 'Unable to complete the operation. Check database settings.';
+            error_log($ex->getMessage());
         }
-
-    } catch (InvalidArgumentException $e) {
-        $error = $e->getMessage();
-    } catch (PDOException $e) {
-        $error = "Database operation failed. Please check the medicines table.";
     }
 }
 
-try {
-    $stmt = $pdo->query(
-        "SELECT * FROM medicines ORDER BY medicine_name ASC"
-    );
-    $medicines = $stmt->fetchAll(PDO::FETCH_ASSOC);
-} catch (PDOException $e) {
-    $medicines = [];
-    $error = $error ?: "Unable to load medicines. Check that the medicines table exists.";
+/* Load medicine inventory */
+$stmt = $pdo->query(
+    "SELECT medicine_id, medicine_name, quantity,
+            expiry_date, unit, low_stock_threshold
+     FROM medicines
+     ORDER BY medicine_name"
+);
+
+$medicines = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+$totalItems = count($medicines);
+$totalQuantity = 0;
+$lowStock = 0;
+
+foreach ($medicines as $medicine) {
+    $totalQuantity += (int)$medicine['quantity'];
+
+    if ((int)$medicine['quantity'] <=
+        (int)$medicine['low_stock_threshold']) {
+        $lowStock++;
+    }
 }
+
+$csrfToken = csrf();
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -114,153 +130,389 @@ try {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Medicine Inventory</title>
-<link rel="stylesheet" href="css/style.css">
+
 <style>
-body{margin:0;background:#f0f7ff;color:#24344d;font-family:Arial,sans-serif}
-header{background:linear-gradient(120deg,#075bb5,#0878e8);color:white;padding:20px 5%}
-header h1{margin-top:0}
-nav{display:flex;gap:18px;flex-wrap:wrap}
-nav a{color:white;text-decoration:none;font-weight:bold}
-main{max-width:1150px;margin:30px auto;padding:0 18px}
-.panel{background:white;padding:24px;margin-bottom:25px;border-radius:12px;border-top:5px solid #0878e8;box-shadow:0 4px 14px #00000010}
-.form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px}
-label{display:block;font-weight:bold;margin-bottom:7px}
-input{box-sizing:border-box;width:100%;padding:12px;border:1px solid #cbd5e1;border-radius:7px;font-size:15px}
-button{padding:10px 14px;border:0;border-radius:6px;background:#0878e8;color:white;cursor:pointer;font-weight:bold}
-button:hover{background:#075bb5}
-.danger{background:#b91c1c}
-.notice{padding:13px;border-radius:7px;background:#dcfce7;color:#166534;margin-bottom:18px}
-.error{background:#fee2e2;color:#991b1b}
-.table-wrap{overflow-x:auto}
-table{width:100%;border-collapse:collapse;min-width:750px}
-th,td{text-align:left;padding:12px;border-bottom:1px solid #e2e8f0}
-th{background:#e7f2ff;color:#075bb5}
-.low{color:#b91c1c;font-weight:bold}
-.ok{color:#15803d;font-weight:bold}
-.inline-form{display:flex;gap:7px;align-items:center}
-.inline-form input{width:100px}
-@media(max-width:600px){main{padding:0 12px}.panel{padding:16px}}
+* {
+    box-sizing: border-box;
+}
+
+body {
+    margin: 0;
+    font-family: Arial, sans-serif;
+    background: #f0f7ff;
+    color: #17365d;
+}
+
+header {
+    background: #075fba;
+    color: white;
+    padding: 18px 25px;
+}
+
+header h2 {
+    margin: 0 0 12px;
+}
+
+nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 15px;
+}
+
+nav a {
+    color: white;
+    text-decoration: none;
+}
+
+.container {
+    max-width: 1150px;
+    margin: 25px auto;
+    padding: 15px;
+}
+
+h1, h2 {
+    color: #075fba;
+}
+
+.cards {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 15px;
+    margin-bottom: 25px;
+}
+
+.card, .panel {
+    background: white;
+    padding: 20px;
+    border-radius: 12px;
+    box-shadow: 0 3px 12px #0001;
+}
+
+.card h3 {
+    margin: 0 0 10px;
+    color: #52657a;
+}
+
+.number {
+    font-size: 28px;
+    font-weight: bold;
+}
+
+form {
+    margin-bottom: 15px;
+}
+
+input, button {
+    padding: 10px;
+    border: 1px solid #ccd6e0;
+    border-radius: 6px;
+    margin: 5px 0;
+}
+
+input {
+    max-width: 100%;
+}
+
+button {
+    background: #075fba;
+    color: white;
+    border: none;
+    cursor: pointer;
+}
+
+button:hover {
+    background: #064b91;
+}
+
+.delete {
+    background: #c62828;
+}
+
+.message {
+    padding: 12px;
+    background: #e4f7e9;
+    color: #176b32;
+    border-radius: 6px;
+    margin-bottom: 15px;
+}
+
+.error {
+    background: #ffe8e8;
+    color: #a52222;
+}
+
+.table-wrap {
+    overflow-x: auto;
+}
+
+table {
+    width: 100%;
+    border-collapse: collapse;
+    min-width: 850px;
+}
+
+th, td {
+    padding: 12px;
+    text-align: left;
+    border-bottom: 1px solid #e1e8f0;
+}
+
+th {
+    background: #eaf3fc;
+}
+
+.low {
+    color: #c62828;
+    font-weight: bold;
+}
+
+.normal {
+    color: #16803c;
+    font-weight: bold;
+}
+
+.stock-form input {
+    width: 90px;
+}
+
+.stock-form .reason {
+    width: 150px;
+}
+
+#apiMessage {
+    margin: 15px 0;
+    font-weight: bold;
+}
+
+@media(max-width:700px) {
+    .cards {
+        grid-template-columns: 1fr;
+    }
+
+    .container {
+        padding: 10px;
+    }
+
+    .panel {
+        padding: 14px;
+    }
+}
 </style>
 </head>
+
 <body>
+
 <header>
-<h1>Smart Community Health Camp</h1>
-<nav>
-<a href="dashboard.php">Dashboard</a>
-<a href="camp-details.php">Camp Details</a>
-<a href="register.php">Patient Registration</a>
-<a href="manage-queue.php">Patient Queue</a>
-<a href="reports.php">Reports</a>
-<a href="manage-medicines.php">Medicine Inventory</a>
-<a href="logout.php">Logout</a>
-</nav>
+    <h2>Smart Community Health Camp</h2>
+    <nav>
+        <a href="dashboard.php">Dashboard</a>
+        <a href="manage-medicines.php">Medicine Inventory</a>
+        <a href="reports.php">Reports</a>
+        <a href="logout.php">Logout</a>
+    </nav>
 </header>
 
-<main>
-<h1>Medicine Inventory</h1>
-<p>Add medicines, update stock, and monitor low inventory.</p>
+<main class="container">
 
-<?php if ($message !== ""): ?>
-<div class="notice"><?= htmlspecialchars($message, ENT_QUOTES, "UTF-8") ?></div>
+<h1>Medicine Inventory Management</h1>
+
+<?php if ($message): ?>
+    <div class="message"><?= e($message) ?></div>
 <?php endif; ?>
 
-<?php if ($error !== ""): ?>
-<div class="notice error"><?= htmlspecialchars($error, ENT_QUOTES, "UTF-8") ?></div>
+<?php if ($error): ?>
+    <div class="message error"><?= e($error) ?></div>
 <?php endif; ?>
 
-<section class="panel">
-<h2>Add a New Medicine</h2>
-<form method="post" action="manage-medicines.php">
-<input type="hidden" name="action" value="add">
+<section class="cards">
+    <div class="card">
+        <h3>Total Medicines</h3>
+        <div class="number"><?= $totalItems ?></div>
+    </div>
 
-<div class="form-grid">
-<div>
-<label for="medicine_name">Medicine Name *</label>
-<input id="medicine_name" name="medicine_name" maxlength="150" required>
-</div>
-<div>
-<label for="quantity">Available Quantity *</label>
-<input id="quantity" name="quantity" type="number" min="0" required>
-</div>
-<div>
-<label for="unit">Unit *</label>
-<input id="unit" name="unit" maxlength="30" value="tablets" required>
-</div>
-<div>
-<label for="expiry_date">Expiry Date</label>
-<input id="expiry_date" name="expiry_date" type="date">
-</div>
-<div>
-<label for="low_stock_limit">Low Stock Warning At *</label>
-<input id="low_stock_limit" name="low_stock_limit" type="number" min="0" value="10" required>
-</div>
-</div>
+    <div class="card">
+        <h3>Total Stock Units</h3>
+        <div class="number"><?= $totalQuantity ?></div>
+    </div>
 
-<p><button type="submit">Add Medicine</button></p>
-</form>
+    <div class="card">
+        <h3>Low Stock Medicines</h3>
+        <div class="number"><?= $lowStock ?></div>
+    </div>
 </section>
 
 <section class="panel">
-<h2>Available Medicines</h2>
+    <h2>Add New Medicine</h2>
 
-<?php if (!$medicines): ?>
-<p>No medicines added yet. Use the form above to add a medicine.</p>
-<?php else: ?>
-<div class="table-wrap">
-<table>
-<thead>
-<tr>
-<th>Name</th>
-<th>Quantity</th>
-<th>Expiry Date</th>
-<th>Stock Alert</th>
-<th>Update Stock</th>
-<th>Delete</th>
-</tr>
-</thead>
-<tbody>
-<?php foreach ($medicines as $medicine): ?>
-<tr>
-<td><?= htmlspecialchars($medicine["medicine_name"], ENT_QUOTES, "UTF-8") ?></td>
-<td>
-<?= (int)$medicine["quantity"] ?>
-<?= htmlspecialchars($medicine["unit"], ENT_QUOTES, "UTF-8") ?>
-</td>
-<td>
-<?= $medicine["expiry_date"]
-    ? htmlspecialchars($medicine["expiry_date"], ENT_QUOTES, "UTF-8")
-    : "Not entered" ?>
-</td>
-<td>
-<?php if ((int)$medicine["quantity"] <= (int)$medicine["low_stock_limit"]): ?>
-<span class="low">Low stock</span>
-<?php else: ?>
-<span class="ok">In stock</span>
-<?php endif; ?>
-</td>
-<td>
-<form class="inline-form" method="post" action="manage-medicines.php">
-<input type="hidden" name="action" value="update">
-<input type="hidden" name="medicine_id" value="<?= (int)$medicine["medicine_id"] ?>">
-<input type="number" name="quantity" min="0" value="<?= (int)$medicine["quantity"] ?>" required aria-label="New stock quantity">
-<button type="submit">Update</button>
-</form>
-</td>
-<td>
-<form method="post" action="manage-medicines.php"
-onsubmit="return confirm('Delete this medicine record?');">
-<input type="hidden" name="action" value="delete">
-<input type="hidden" name="medicine_id" value="<?= (int)$medicine["medicine_id"] ?>">
-<button type="submit" class="danger">Delete</button>
-</form>
-</td>
-</tr>
-<?php endforeach; ?>
-</tbody>
-</table>
-</div>
-<?php endif; ?>
+    <form method="POST">
+        <input type="hidden" name="csrf"
+               value="<?= e($csrfToken) ?>">
+        <input type="hidden" name="page_action" value="add">
+
+        <label>Medicine Name</label><br>
+        <input type="text" name="medicine_name"
+               maxlength="150" required><br>
+
+        <label>Initial Quantity</label><br>
+        <input type="number" name="quantity"
+               min="0" required><br>
+
+        <label>Unit</label><br>
+        <input type="text" name="unit"
+               value="units" maxlength="30" required><br>
+
+        <label>Expiry Date</label><br>
+        <input type="date" name="expiry_date"><br>
+
+        <label>Low Stock Alert Threshold</label><br>
+        <input type="number" name="low_stock_threshold"
+               value="10" min="0" required><br>
+
+        <button type="submit">Add Medicine</button>
+    </form>
 </section>
+
+<div id="apiMessage" role="status"></div>
+
+<section class="panel" style="margin-top:25px">
+    <h2>Medicine Stock Details</h2>
+
+    <div class="table-wrap">
+    <table>
+        <thead>
+        <tr>
+            <th>ID</th>
+            <th>Medicine</th>
+            <th>Quantity</th>
+            <th>Expiry Date</th>
+            <th>Stock Status</th>
+            <th>Update Stock</th>
+            <th>Threshold</th>
+            <th>Delete</th>
+        </tr>
+        </thead>
+
+        <tbody>
+        <?php if (!$medicines): ?>
+            <tr>
+                <td colspan="8">No medicines available.</td>
+            </tr>
+        <?php endif; ?>
+
+        <?php foreach ($medicines as $medicine): ?>
+            <?php
+            $id = (int)$medicine['medicine_id'];
+            $qty = (int)$medicine['quantity'];
+            $threshold = (int)$medicine['low_stock_threshold'];
+            $isLow = $qty <= $threshold;
+            ?>
+
+            <tr>
+                <td><?= $id ?></td>
+
+                <td><?= e($medicine['medicine_name']) ?></td>
+
+                <td>
+                    <?= $qty ?> <?= e($medicine['unit'] ?? 'units') ?>
+                </td>
+
+                <td><?= e($medicine['expiry_date'] ?? 'Not specified') ?></td>
+
+                <td class="<?= $isLow ? 'low' : 'normal' ?>">
+                    <?= $isLow ? 'Low Stock' : 'Available' ?>
+                </td>
+
+                <td>
+                    <form class="stock-form" data-action="stock">
+                        <input type="hidden" name="action" value="stock">
+                        <input type="hidden" name="medicine_id"
+                               value="<?= $id ?>">
+                        <input type="hidden" name="csrf"
+                               value="<?= e($csrfToken) ?>">
+
+                        <input type="number" name="value"
+                               placeholder="+/- Qty" required>
+
+                        <input class="reason" type="text"
+                               name="reason" placeholder="Reason" required>
+
+                        <button type="submit">Update</button>
+                    </form>
+                </td>
+
+                <td>
+                    <form class="stock-form" data-action="threshold">
+                        <input type="hidden" name="action"
+                               value="threshold">
+                        <input type="hidden" name="medicine_id"
+                               value="<?= $id ?>">
+                        <input type="hidden" name="csrf"
+                               value="<?= e($csrfToken) ?>">
+
+                        <input type="number" name="value"
+                               min="0" value="<?= $threshold ?>" required>
+
+                        <button type="submit">Save</button>
+                    </form>
+                </td>
+
+                <td>
+                    <form method="POST"
+                          onsubmit="return confirm('Delete this medicine?')">
+                        <input type="hidden" name="csrf"
+                               value="<?= e($csrfToken) ?>">
+                        <input type="hidden" name="page_action"
+                               value="delete">
+                        <input type="hidden" name="medicine_id"
+                               value="<?= $id ?>">
+
+                        <button type="submit" class="delete">
+                            Delete
+                        </button>
+                    </form>
+                </td>
+            </tr>
+        <?php endforeach; ?>
+        </tbody>
+    </table>
+    </div>
+</section>
+
 </main>
+
+<script>
+document.querySelectorAll('.stock-form').forEach(form => {
+    form.addEventListener('submit', async function(event) {
+        event.preventDefault();
+
+        const button = this.querySelector('button');
+        const message = document.getElementById('apiMessage');
+
+        button.disabled = true;
+        message.textContent = 'Updating medicine information...';
+
+        try {
+            const response = await fetch('api/action.php', {
+                method: 'POST',
+                body: new FormData(this)
+            });
+
+            const data = await response.json();
+
+            if (!response.ok || !data.ok) {
+                throw new Error(data.error || 'Update failed.');
+            }
+
+            message.textContent = 'Updated successfully. Refreshing...';
+            window.location.reload();
+
+        } catch (error) {
+            message.textContent = error.message;
+            button.disabled = false;
+        }
+    });
+});
+</script>
+
 </body>
 </html>

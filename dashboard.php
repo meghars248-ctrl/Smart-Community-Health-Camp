@@ -1,117 +1,180 @@
-<?php
-session_start();
 
-// 1. Protect the dashboard: the user must be logged in.
-if (!isset($_SESSION["user_id"], $_SESSION["role"])) {
-    header("Location: login.php");
+<?php
+require_once __DIR__ . '/includes/lib.php';
+
+// CHECK LOGIN
+if (empty($_SESSION['user_id']) || empty($_SESSION['role'])) {
+    header('Location: login.php');
     exit;
 }
 
-// 2. Connect to the database.
-require_once __DIR__ . "/database.php";
+$role = trim((string)$_SESSION['role']);
+$name = $_SESSION['full_name'] ?? 'User';
 
-// 3. Read the logged-in user's details.
-$role = trim((string)$_SESSION["role"]);
-$name = $_SESSION["full_name"] ?? "User";
+// VALIDATE ROLE
+if (!in_array($role, ['Admin', 'Doctor', 'Volunteer'], true)) {
+    exit('Invalid account role. Contact administrator.');
+}
 
-// 4. Set safe default values for dashboard statistics.
+// CHANGE LANGUAGE
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['change_language'])) {
+
+    if (!hash_equals(csrf(), $_POST['csrf'] ?? '')) {
+        exit('Invalid security token. Please reload the page.');
+    }
+
+    $_SESSION['lang'] = ($_POST['language'] ?? 'en') === 'kn' ? 'kn' : 'en';
+
+    try {
+        $stmt = $pdo->prepare(
+            'UPDATE users SET lang=? WHERE user_id=?'
+        );
+        $stmt->execute([
+            $_SESSION['lang'],
+            $_SESSION['user_id']
+        ]);
+    } catch (PDOException $ex) {
+        error_log($ex->getMessage());
+    }
+
+    header('Location: dashboard.php');
+    exit;
+}
+
+// LOAD USER LANGUAGE
+if (!isset($_SESSION['lang'])) {
+    try {
+        $stmt = $pdo->prepare(
+            'SELECT lang FROM users WHERE user_id=?'
+        );
+        $stmt->execute([$_SESSION['user_id']]);
+
+        $_SESSION['lang'] =
+            $stmt->fetchColumn() === 'kn' ? 'kn' : 'en';
+
+    } catch (PDOException $ex) {
+        error_log($ex->getMessage());
+        $_SESSION['lang'] = 'en';
+    }
+}
+
+// OUTPUT ESCAPING
+function h($value): string {
+    return htmlspecialchars(
+        (string)$value,
+        ENT_QUOTES,
+        'UTF-8'
+    );
+}
+
+// DASHBOARD STATISTICS
 $totalCamps = 0;
 $totalPatients = 0;
 $waitingPatients = 0;
 $totalMedicines = 0;
 $dbError = false;
-$dbErrorMessage = "";
 
-// Escape output before displaying it in HTML.
-function h($value): string
-{
-    return htmlspecialchars((string)$value, ENT_QUOTES, "UTF-8");
-}
-
-// 5. Load the four summary counts.
-// Each query is handled separately so one failed statistic does not
-// prevent the other statistics from being displayed.
 try {
+
     $totalCamps = (int)$pdo->query(
-        "SELECT COUNT(*) FROM health_camps"
+        'SELECT COUNT(*) FROM health_camps'
     )->fetchColumn();
-} catch (PDOException $e) {
-    $dbError = true;
-    $dbErrorMessage = "Health camp count could not be loaded.";
-}
 
-try {
-    // Counts unique patient profiles, not camp registrations.
     $totalPatients = (int)$pdo->query(
-        "SELECT COUNT(*) FROM patients"
+        'SELECT COUNT(*) FROM patients'
     )->fetchColumn();
-} catch (PDOException $e) {
-    $dbError = true;
-    $dbErrorMessage .= " Patient count could not be loaded.";
-}
 
-try {
     $waitingPatients = (int)$pdo->query(
         "SELECT COUNT(*) FROM registrations
-         WHERE queue_status = 'Waiting'"
+         WHERE queue_status='Waiting'"
     )->fetchColumn();
-} catch (PDOException $e) {
+
+    $totalMedicines = (int)$pdo->query(
+        'SELECT COALESCE(SUM(quantity),0) FROM medicines'
+    )->fetchColumn();
+
+} catch (PDOException $ex) {
     $dbError = true;
-    $dbErrorMessage .= " Waiting patient count could not be loaded.";
+    error_log($ex->getMessage());
 }
 
-try {
-    // Total available units in the medicine inventory.
-    $totalMedicines = (int)$pdo->query(
-        "SELECT COALESCE(SUM(quantity), 0) FROM medicines"
-    )->fetchColumn();
-} catch (PDOException $e) {
-    $dbError = true;
-    $dbErrorMessage .= " Medicine stock count could not be loaded.";
-}
+$csrfToken = csrf();
 ?>
+
 <!DOCTYPE html>
-<html lang="en">
+<html lang="<?= lang() === 'kn' ? 'kn' : 'en' ?>">
+
 <head>
+
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Health Camp Dashboard</title>
-<link rel="stylesheet" href="css/style.css">
+
+<title><?= e(t('dashboard')) ?> - Smart Community Health Camp</title>
 
 <style>
+
 * {
     box-sizing: border-box;
 }
 
-body.dashboard-page {
-    min-height: 100vh;
+body {
     margin: 0;
     background: #f0f7ff;
     color: #17365d;
     font-family: Arial, sans-serif;
 }
 
+header {
+    background: linear-gradient(120deg,#075bb5,#0878e8);
+    color: white;
+    padding: 20px 5%;
+}
+
+header h2 {
+    margin-top: 0;
+}
+
+nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+}
+
+nav a {
+    color: white;
+    text-decoration: none;
+    font-weight: bold;
+}
+
+nav a:hover {
+    text-decoration: underline;
+}
+
+.language-form {
+    margin-top: 18px;
+}
+
+.language-form select {
+    padding: 9px;
+    border-radius: 6px;
+}
+
 .dashboard-main {
-    width: min(1250px, 100%);
-    margin: 0 auto;
+    width: min(1250px,100%);
+    margin: auto;
     padding: 28px 20px 45px;
 }
 
 .welcome-card {
-    background: #fff;
+    background: white;
     border-radius: 18px;
     padding: 28px;
     margin-bottom: 28px;
-    box-shadow: 0 5px 20px rgba(20, 60, 100, .08);
+    box-shadow: 0 5px 20px #143c6414;
 }
 
 .welcome-card h1 {
-    margin: 0 0 12px;
     color: #075fba;
-}
-
-.welcome-card p {
-    margin: 8px 0;
 }
 
 .dashboard-message {
@@ -119,13 +182,12 @@ body.dashboard-page {
     color: #755500;
     padding: 13px 16px;
     border-radius: 8px;
-    margin: 15px 0 22px;
+    margin-bottom: 20px;
 }
 
-/* Clickable dashboard summary cards */
 .dashboard-stats {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(4,minmax(0,1fr));
     gap: 18px;
     margin: 20px 0 32px;
 }
@@ -135,13 +197,11 @@ body.dashboard-page {
     min-height: 145px;
     padding: 22px;
     border-radius: 15px;
-    background: #fff;
+    background: white;
     border-top: 5px solid #087fe5;
-    box-shadow: 0 5px 18px rgba(20, 60, 100, .09);
+    box-shadow: 0 5px 18px #143c6417;
     color: inherit;
     text-decoration: none;
-    transition: transform .2s ease, box-shadow .2s ease;
-    cursor: pointer;
 }
 
 .stat-card.patients {
@@ -156,44 +216,28 @@ body.dashboard-page {
     border-top-color: #8b5cf6;
 }
 
-.stat-card:hover,
-.stat-card:focus-visible {
-    transform: translateY(-4px);
-    box-shadow: 0 9px 24px rgba(20, 60, 100, .16);
-    outline: 3px solid rgba(8, 127, 229, .22);
-    outline-offset: 2px;
-}
-
 .stat-card h2 {
-    margin: 0 0 12px;
     font-size: 16px;
-    font-weight: 600;
     color: #52657a;
 }
 
 .stat-number {
-    margin: 0;
     font-size: 32px;
     font-weight: bold;
-    color: #123b70;
 }
 
 .stat-hint {
-    display: block;
-    margin-top: 12px;
     color: #0875c9;
     font-size: 14px;
 }
 
-/* Administration / role-specific navigation cards */
 .section-title {
     margin: 20px 0;
-    color: #17365d;
 }
 
 .dashboard-links {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(3,minmax(0,1fr));
     gap: 20px;
 }
 
@@ -201,20 +245,16 @@ body.dashboard-page {
     display: block;
     padding: 24px;
     border-radius: 15px;
-    background: #fff;
+    background: white;
     border-top: 5px solid #087fe5;
-    box-shadow: 0 5px 18px rgba(20, 60, 100, .08);
+    box-shadow: 0 5px 18px #143c6414;
     text-decoration: none;
     color: #17365d;
-    transition: transform .2s ease, box-shadow .2s ease;
 }
 
 .dashboard-link:hover,
-.dashboard-link:focus-visible {
-    transform: translateY(-4px);
-    box-shadow: 0 9px 24px rgba(20, 60, 100, .15);
-    outline: 3px solid rgba(8, 127, 229, .18);
-    outline-offset: 2px;
+.stat-card:hover {
+    transform: translateY(-3px);
 }
 
 .dashboard-link h3 {
@@ -224,20 +264,17 @@ body.dashboard-page {
 
 .dashboard-link p {
     color: #52657a;
-    margin-bottom: 0;
+    line-height: 1.5;
 }
 
-@media (max-width: 900px) {
-    .dashboard-stats {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
-
+@media(max-width:900px) {
+    .dashboard-stats,
     .dashboard-links {
-        grid-template-columns: repeat(2, minmax(0, 1fr));
+        grid-template-columns: repeat(2,minmax(0,1fr));
     }
 }
 
-@media (max-width: 550px) {
+@media(max-width:550px) {
     .dashboard-main {
         padding: 16px 12px 30px;
     }
@@ -251,182 +288,255 @@ body.dashboard-page {
         grid-template-columns: 1fr;
     }
 }
+
 </style>
+
 </head>
 
-<body class="dashboard-page">
+<body>
 
 <header>
+
     <h2>♥ Smart Community Health Camp</h2>
+
     <nav>
-        <a href="index.php">Home</a>
-        <a href="dashboard.php">Dashboard</a>
-        <a href="camp-details.php">Camp Details</a>
-        <a href="register.php">Patient Registration</a>
-        <a href="queue-status.php">Queue Status</a>
-        <a href="reports.php">Reports</a>
-        <a href="logout.php">Logout</a>
+        <a href="index.php"><?= e(t('home')) ?></a>
+        <a href="dashboard.php"><?= e(t('dashboard')) ?></a>
+        <a href="camp-details.php"><?= e(t('total_camps')) ?></a>
+        <a href="register.php"><?= e(t('patient_registration')) ?></a>
+        <a href="queue-status.php"><?= e(t('queue_status')) ?></a>
+        <a href="reports.php"><?= e(t('reports')) ?></a>
+        <a href="logout.php"><?= e(t('logout')) ?></a>
     </nav>
+
+    <form class="language-form" method="post">
+
+        <input
+            type="hidden"
+            name="csrf"
+            value="<?= e($csrfToken) ?>"
+        >
+
+        <input
+            type="hidden"
+            name="change_language"
+            value="1"
+        >
+
+        <label for="language">Language:</label>
+
+        <select
+            name="language"
+            id="language"
+            onchange="this.form.submit()"
+        >
+            <option value="en" <?= lang()==='en'?'selected':'' ?>>
+                English
+            </option>
+
+            <option value="kn" <?= lang()==='kn'?'selected':'' ?>>
+                ಕನ್ನಡ
+            </option>
+        </select>
+
+    </form>
+
 </header>
 
 <main class="dashboard-main">
 
     <section class="welcome-card">
-        <h1>Welcome, <?= h($name) ?>!</h1>
-        <p>Your role: <strong><?= h($role) ?></strong></p>
-        <p>Manage community health camp activities from one place.</p>
+
+        <h1>
+            <?= e(t('welcome')) ?>, <?= h($name) ?>!
+        </h1>
+
+        <p>
+            <?= e(t('your_role')) ?>:
+            <strong><?= h($role) ?></strong>
+        </p>
+
+        <p><?= e(t('manage_activities')) ?></p>
+
     </section>
 
     <?php if ($dbError): ?>
-        <div class="dashboard-message" role="alert">
-            <?= h($dbErrorMessage) ?>
-            Please check the table and column names in your database.
+
+        <div class="dashboard-message">
+            Dashboard statistics could not be completely loaded.
         </div>
+
     <?php endif; ?>
 
-    <!-- Each summary card opens the relevant detail page. -->
-    <section class="dashboard-stats" aria-label="Dashboard summary">
+    <!-- DASHBOARD STATISTICS -->
 
-        <a class="stat-card"
-           href="manage-camps.php"
-           aria-label="View all health camps">
-            <h2>Total Health Camps</h2>
+    <section class="dashboard-stats">
+
+        <a
+            class="stat-card"
+            href="<?= $role === 'Admin' ? 'manage-camps.php' : 'camp-details.php' ?>"
+        >
+            <h2><?= e(t('total_health_camps')) ?></h2>
             <p class="stat-number"><?= $totalCamps ?></p>
-            <span class="stat-hint">Click to view camp details →</span>
+            <span class="stat-hint">View camp details →</span>
         </a>
 
-        <a class="stat-card patients"
-           href="patient-details.php"
-           aria-label="Search and view registered patient details">
-            <h2>Registered Patients</h2>
+        <a class="stat-card patients" href="patient-details.php">
+            <h2><?= e(t('registered_patients')) ?></h2>
             <p class="stat-number"><?= $totalPatients ?></p>
-            <span class="stat-hint">Click to search patient history →</span>
+            <span class="stat-hint">Patient history →</span>
         </a>
 
-        <a class="stat-card waiting"
-           href="manage-queue.php?status=Waiting"
-           aria-label="View patients currently waiting">
-            <h2>Patients Waiting</h2>
+        <a class="stat-card waiting" href="manage-queue.php?status=Waiting">
+            <h2><?= e(t('patients_waiting')) ?></h2>
             <p class="stat-number"><?= $waitingPatients ?></p>
-            <span class="stat-hint">Click to view waiting patients →</span>
+            <span class="stat-hint">View waiting patients →</span>
         </a>
 
-        <a class="stat-card medicines"
-           href="manage-medicines.php"
-           aria-label="View medicine inventory">
-            <h2>Medicine Stock</h2>
-            <p class="stat-number"><?= $totalMedicines ?></p>
-            <span class="stat-hint">Units in inventory · View stock →</span>
-        </a>
+        <?php if ($role === 'Admin'): ?>
+
+            <a class="stat-card medicines" href="manage-medicines.php">
+                <h2><?= e(t('medicine_stock')) ?></h2>
+                <p class="stat-number"><?= $totalMedicines ?></p>
+                <span class="stat-hint">View stock →</span>
+            </a>
+
+        <?php else: ?>
+
+            <div class="stat-card medicines">
+                <h2><?= e(t('medicine_stock')) ?></h2>
+                <p class="stat-number"><?= $totalMedicines ?></p>
+                <span class="stat-hint">Available stock</span>
+            </div>
+
+        <?php endif; ?>
 
     </section>
 
-    <?php if ($role === "Admin"): ?>
+    <!-- ADMIN DASHBOARD -->
 
-        <h2 class="section-title">Administration</h2>
+    <?php if ($role === 'Admin'): ?>
+
+        <h2 class="section-title">
+            <?= e(t('administration')) ?>
+        </h2>
 
         <section class="dashboard-links">
+
             <a class="dashboard-link" href="manage-camps.php">
-                <h3>Manage Health Camps</h3>
-                <p>Create, update and manage camp information.</p>
+                <h3><?= e(t('manage_camps')) ?></h3>
+                <p>Create and manage health camps.</p>
             </a>
 
             <a class="dashboard-link" href="manage-queue.php">
-                <h3>Patient Queue</h3>
-                <p>View waiting, consultation and completed patients.</p>
+                <h3><?= e(t('patient_queue')) ?></h3>
+                <p>Manage patient queue and consultation status.</p>
             </a>
 
             <a class="dashboard-link" href="manage-users.php">
-                <h3>Manage Users</h3>
-                <p>Manage system user accounts.</p>
+                <h3><?= e(t('manage_users')) ?></h3>
+                <p>Manage user accounts.</p>
             </a>
 
             <a class="dashboard-link" href="manage-medicines.php">
-                <h3>Medicine Inventory</h3>
-                <p>Review medicines and update stock.</p>
+                <h3><?= e(t('medicine_stock')) ?></h3>
+                <p>Manage medicine inventory.</p>
             </a>
 
             <a class="dashboard-link" href="reports.php">
-                <h3>Reports</h3>
-                <p>Review camp and registration reports.</p>
+                <h3><?= e(t('reports')) ?></h3>
+                <p>View health camp reports.</p>
             </a>
 
             <a class="dashboard-link" href="volunteer-list.php">
-                <h3>Volunteer List</h3>
+                <h3><?= e(t('volunteer_list')) ?></h3>
                 <p>View volunteer information.</p>
             </a>
 
             <a class="dashboard-link" href="onsite-qr.php">
                 <h3>On-Spot Registration QR Codes</h3>
-                <p>Open camp-specific QR codes for on-spot registration.</p>
+                <p>Manage camp registration QR codes.</p>
             </a>
 
             <a class="dashboard-link" href="patient-details.php">
-                <h3>Patient Details and Camp History</h3>
-                <p>Search a patient and view all camps attended and token history.</p>
+                <h3><?= e(t('patient_details')) ?></h3>
+                <p>Search patient details and history.</p>
             </a>
+
         </section>
 
-    <?php elseif ($role === "Doctor"): ?>
+    <!-- DOCTOR DASHBOARD -->
 
-        <h2 class="section-title">Doctor Dashboard</h2>
+    <?php elseif ($role === 'Doctor'): ?>
+
+        <h2 class="section-title">
+            <?= e(t('doctor_dashboard')) ?>
+        </h2>
 
         <section class="dashboard-links">
+
             <a class="dashboard-link" href="manage-queue.php">
-                <h3>Patient Queue</h3>
-                <p>Review the queue and update consultation status.</p>
+                <h3><?= e(t('patient_queue')) ?></h3>
+                <p>Review patients and update consultation status.</p>
             </a>
 
             <a class="dashboard-link" href="queue-status.php">
-                <h3>Queue Status</h3>
-                <p>Check current patient queue status.</p>
+                <h3><?= e(t('queue_status')) ?></h3>
+                <p>Check patient queue status.</p>
             </a>
 
             <a class="dashboard-link" href="patient-details.php">
-                <h3>Patient Details and Camp History</h3>
-                <p>Search patient details and review previous camp registrations.</p>
+                <h3><?= e(t('patient_details')) ?></h3>
+                <p>Review patient details and history.</p>
             </a>
+
+            <a class="dashboard-link" href="prescription.php">
+                <h3>Doctor Prescription</h3>
+                <p>Create patient prescriptions and prepare WhatsApp messages.</p>
+            </a>
+
         </section>
 
-    <?php elseif ($role === "Volunteer"): ?>
+    <!-- VOLUNTEER DASHBOARD -->
 
-        <h2 class="section-title">Volunteer Dashboard</h2>
+    <?php elseif ($role === 'Volunteer'): ?>
+
+        <h2 class="section-title">
+            <?= e(t('volunteer_dashboard')) ?>
+        </h2>
 
         <section class="dashboard-links">
+
             <a class="dashboard-link" href="register.php">
-                <h3>Patient Registration</h3>
+                <h3><?= e(t('patient_registration')) ?></h3>
                 <p>Register patients at the camp counter.</p>
             </a>
 
             <a class="dashboard-link" href="queue-status.php">
-                <h3>Queue Status</h3>
+                <h3><?= e(t('queue_status')) ?></h3>
                 <p>Check patient tokens and queue status.</p>
             </a>
 
             <a class="dashboard-link" href="volunteer-list.php">
-                <h3>Volunteer List</h3>
+                <h3><?= e(t('volunteer_list')) ?></h3>
                 <p>View volunteer information.</p>
             </a>
 
             <a class="dashboard-link" href="onsite-qr.php">
                 <h3>On-Spot Registration QR Codes</h3>
-                <p>Open camp-specific QR codes for on-spot registration.</p>
+                <p>Open camp registration QR codes.</p>
             </a>
 
             <a class="dashboard-link" href="patient-details.php">
-                <h3>Patient Details and Camp History</h3>
-                <p>Search patient details and view camp registration history.</p>
+                <h3><?= e(t('patient_details')) ?></h3>
+                <p>Search patient details and camp history.</p>
             </a>
+
         </section>
-
-    <?php else: ?>
-
-        <p class="dashboard-message" role="alert">
-            Your account role is not recognized. Please contact the administrator.
-        </p>
 
     <?php endif; ?>
 
 </main>
+
 </body>
 </html>

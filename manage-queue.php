@@ -1,19 +1,16 @@
 
 <?php
-session_start();
-require_once "database.php";
+require_once __DIR__ . "/includes/lib.php";
 
-// Session and role protection
-if (
-    !isset($_SESSION["user_id"], $_SESSION["role"]) ||
-    !in_array($_SESSION["role"], ["Admin", "Doctor", "Volunteer"], true)
-) {
+// Login and role protection
+if (empty($_SESSION["user_id"]) || empty($_SESSION["role"])) {
     header("Location: login.php");
     exit;
 }
 
-function h($value) {
-    return htmlspecialchars((string)($value ?? ""), ENT_QUOTES, "UTF-8");
+if (!in_array($_SESSION["role"], ["Admin", "Doctor", "Volunteer"], true)) {
+    http_response_code(403);
+    exit("You do not have permission to access this page.");
 }
 
 $statuses = ["Waiting", "In Consultation", "Completed"];
@@ -21,9 +18,14 @@ $statuses = ["Waiting", "In Consultation", "Completed"];
 $message = "";
 $error = "";
 
+// Escape HTML output
+function h($value): string {
+    return htmlspecialchars((string)($value ?? ""), ENT_QUOTES, "UTF-8");
+}
+
 // Read filters
 $statusFilter = $_GET["status"] ?? "";
-$campFilter = filter_input(INPUT_GET, "camp_id", FILTER_VALIDATE_INT);
+$campFilter = filter_var($_GET["camp_id"] ?? null, FILTER_VALIDATE_INT);
 $search = trim($_GET["search"] ?? "");
 
 if (!in_array($statusFilter, $statuses, true)) {
@@ -34,58 +36,122 @@ if (!$campFilter || $campFilter < 1) {
     $campFilter = null;
 }
 
-// Update patient status
+// CSRF token
+$csrfToken = csrf();
+
+// Update patient queue status
 if ($_SERVER["REQUEST_METHOD"] === "POST" && isset($_POST["update_status"])) {
 
-    $registrationId = filter_input(
-        INPUT_POST,
-        "registration_id",
-        FILTER_VALIDATE_INT
-    );
-
-    $newStatus = $_POST["queue_status"] ?? "";
-
-    if (
-        !$registrationId ||
-        !in_array($newStatus, $statuses, true)
-    ) {
-        $error = "Invalid registration or status.";
+    if (!hash_equals($csrfToken, $_POST["csrf"] ?? "")) {
+        $error = "Invalid security token. Please reload the page.";
     } else {
-        try {
-            $update = $pdo->prepare(
-                "UPDATE registrations
-                 SET queue_status = ?
-                 WHERE registration_id = ?"
-            );
 
-            $update->execute([$newStatus, $registrationId]);
+        $registrationId = filter_var(
+            $_POST["registration_id"] ?? null,
+            FILTER_VALIDATE_INT
+        );
 
-            $params = ["status" => $_POST["return_status"] ?? ""];
+        $newStatus = $_POST["queue_status"] ?? "";
+        $expectedStatus = $_POST["current_status"] ?? "";
 
-            if (!in_array($params["status"], $statuses, true)) {
-                $params["status"] = "";
+        if (
+            !$registrationId ||
+            !in_array($newStatus, $statuses, true) ||
+            !in_array($expectedStatus, $statuses, true)
+        ) {
+            $error = "Invalid registration or queue status.";
+        } else {
+
+            try {
+                $pdo->beginTransaction();
+
+                // Lock and read the current registration status.
+                $check = $pdo->prepare(
+                    "SELECT queue_status
+                     FROM registrations
+                     WHERE registration_id = ?
+                     FOR UPDATE"
+                );
+
+                $check->execute([$registrationId]);
+                $currentStatus = $check->fetchColumn();
+
+                if ($currentStatus === false) {
+                    throw new RuntimeException("Registration record not found.");
+                }
+
+                // Prevent overwriting a status changed by another user.
+                if ($currentStatus !== $expectedStatus) {
+                    throw new RuntimeException(
+                        "Status already changed. Please reopen the queue list."
+                    );
+                }
+
+                if ($currentStatus !== $newStatus) {
+
+                    $update = $pdo->prepare(
+                        "UPDATE registrations
+                         SET queue_status = ?
+                         WHERE registration_id = ?"
+                    );
+
+                    $update->execute([
+                        $newStatus,
+                        $registrationId
+                    ]);
+                }
+
+                $pdo->commit();
+
+                // Preserve the existing filters after updating.
+                $params = [];
+
+                $returnStatus = $_POST["return_status"] ?? "";
+
+                if (in_array($returnStatus, $statuses, true)) {
+                    $params["status"] = $returnStatus;
+                }
+
+                $returnCamp = filter_var(
+                    $_POST["return_camp_id"] ?? null,
+                    FILTER_VALIDATE_INT
+                );
+
+                if ($returnCamp && $returnCamp > 0) {
+                    $params["camp_id"] = $returnCamp;
+                }
+
+                $returnSearch = trim($_POST["return_search"] ?? "");
+
+                if ($returnSearch !== "") {
+                    $params["search"] = $returnSearch;
+                }
+
+                $params["updated"] = "1";
+
+                header(
+                    "Location: manage-queue.php?" .
+                    http_build_query($params)
+                );
+                exit;
+
+            } catch (RuntimeException $ex) {
+
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+
+                $error = $ex->getMessage();
+
+            } catch (Throwable $ex) {
+
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+
+                error_log("Queue update error: " . $ex->getMessage());
+                $error = "Unable to update patient status. Please try again.";
             }
-
-            if (!empty($_POST["return_camp_id"])) {
-                $params["camp_id"] = (int)$_POST["return_camp_id"];
-            }
-
-            if (!empty($_POST["return_search"])) {
-                $params["search"] = trim($_POST["return_search"]);
-            }
-
-            $params = array_filter(
-                $params,
-                fn($value) => $value !== ""
-            );
-
-            $params["updated"] = "1";
-
-            header("Location: manage-queue.php?" . http_build_query($params));
-            exit;
-
-        } catch (PDOException $e) {
-            $error = "Unable to update patient status.";
         }
     }
 }
@@ -133,8 +199,11 @@ try {
 
     // Find selected camp
     if ($campFilter !== null) {
+
         $campNameStmt = $pdo->prepare(
-            "SELECT camp_name FROM health_camps WHERE camp_id = ?"
+            "SELECT camp_name
+             FROM health_camps
+             WHERE camp_id = ?"
         );
 
         $campNameStmt->execute([$campFilter]);
@@ -191,7 +260,7 @@ try {
         $params[] = $campFilter;
     }
 
-    // Search filter
+    // Search by patient name, token or patient ID
     if ($search !== "") {
         $sql .= "
             AND (
@@ -218,8 +287,10 @@ try {
     $registrations = $stmt->fetchAll(PDO::FETCH_ASSOC);
     $totalDisplayed = count($registrations);
 
-} catch (PDOException $e) {
-    $error = "Unable to retrieve patient records. Please check your database columns.";
+} catch (Throwable $ex) {
+
+    error_log("Queue loading error: " . $ex->getMessage());
+    $error = $error ?: "Unable to retrieve patient records. Please check your database.";
 }
 
 // Show records when a status, camp or search is selected
@@ -230,17 +301,20 @@ $showRecords = (
 );
 
 ?>
-
 <!DOCTYPE html>
 <html lang="en">
 
 <head>
+
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
 <title>Patient Queue Management</title>
 
+<link rel="stylesheet" href="css/style.css">
+
 <style>
+
 * {
     box-sizing: border-box;
 }
@@ -318,7 +392,7 @@ h2, h3 {
     color: #991b1b;
 }
 
-/* Status cards */
+/* Status summary cards */
 
 .summary-grid {
     display: grid;
@@ -335,7 +409,6 @@ h2, h3 {
     border-top: 5px solid #e6a23c;
     text-decoration: none;
     color: #23364d;
-    cursor: pointer;
     transition: .2s;
 }
 
@@ -387,7 +460,7 @@ h2, h3 {
     padding: 20px;
     color: #23364d;
     text-decoration: none;
-    cursor: pointer;
+    transition: .2s;
 }
 
 .camp-card:hover {
@@ -405,7 +478,7 @@ h2, h3 {
     font-weight: bold;
 }
 
-/* Search */
+/* Search filters */
 
 .filter-grid {
     display: grid;
@@ -451,14 +524,14 @@ h2, h3 {
     color: #075bbb;
 }
 
-/* Patient records */
+/* Patient cards */
 
 .patient-card {
     background: white;
     border-left: 5px solid #0878e8;
     border-radius: 13px;
-    padding: 22px;
-    margin: 18px 0;
+    padding: 16px;
+    margin: 12px 0;
     box-shadow: 0 4px 15px rgba(20, 50, 90, .06);
 }
 
@@ -468,6 +541,7 @@ h2, h3 {
     align-items: center;
     flex-wrap: wrap;
     gap: 12px;
+    margin-bottom: 10px;
 }
 
 .patient-top h3 {
@@ -478,27 +552,27 @@ h2, h3 {
     background: #e7f2ff;
     color: #075bbb;
     border-radius: 25px;
-    padding: 9px 15px;
+    padding: 8px 13px;
     font-weight: bold;
 }
 
 .patient-details {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
-    gap: 12px;
-    margin: 20px 0;
+    gap: 9px;
+    margin: 14px 0;
 }
 
 .detail {
     background: #f5f9fe;
-    padding: 13px;
+    padding: 10px;
     border-radius: 8px;
     overflow-wrap: anywhere;
 }
 
 .detail strong {
     display: block;
-    margin-bottom: 6px;
+    margin-bottom: 5px;
     color: #52657b;
     font-size: 13px;
 }
@@ -531,7 +605,7 @@ h2, h3 {
     flex-wrap: wrap;
     align-items: end;
     gap: 12px;
-    padding-top: 18px;
+    padding-top: 14px;
     border-top: 1px solid #e5edf5;
 }
 
@@ -559,6 +633,7 @@ h2, h3 {
 }
 
 @media(max-width: 600px) {
+
     .summary-grid,
     .camp-grid,
     .filter-grid,
@@ -572,7 +647,7 @@ h2, h3 {
 
     .panel,
     .patient-card {
-        padding: 16px;
+        padding: 14px;
     }
 
     .update-form {
@@ -584,12 +659,15 @@ h2, h3 {
         width: 100%;
     }
 }
+
 </style>
+
 </head>
 
 <body>
 
 <header>
+
     <div class="header-row">
         <h1>♥ Smart Community Health Camp</h1>
         <span>Patient Queue Management</span>
@@ -604,6 +682,7 @@ h2, h3 {
         <a href="reports.php">Reports</a>
         <a href="logout.php">Logout</a>
     </nav>
+
 </header>
 
 <main class="container">
@@ -616,15 +695,18 @@ h2, h3 {
     </p>
 
     <?php if ($message): ?>
-        <div class="notice" role="status"><?= h($message) ?></div>
+        <div class="notice" role="status">
+            <?= h($message) ?>
+        </div>
     <?php endif; ?>
 
     <?php if ($error): ?>
-        <div class="notice error" role="alert"><?= h($error) ?></div>
+        <div class="notice error" role="alert">
+            <?= h($error) ?>
+        </div>
     <?php endif; ?>
 
-
-    <!-- THREE STATUS CARDS -->
+    <!-- STATUS SUMMARY CARDS -->
 
     <section class="summary-grid">
 
@@ -637,7 +719,7 @@ h2, h3 {
                 <?= $counts["Waiting"] ?>
             </div>
 
-            <small>Click to view waiting patient details →</small>
+            <small>View waiting patient details →</small>
 
         </a>
 
@@ -650,7 +732,7 @@ h2, h3 {
                 <?= $counts["In Consultation"] ?>
             </div>
 
-            <small>Click to view consultation details →</small>
+            <small>View consultation details →</small>
 
         </a>
 
@@ -663,12 +745,11 @@ h2, h3 {
                 <?= $counts["Completed"] ?>
             </div>
 
-            <small>Click to view completed patient details →</small>
+            <small>View completed patient details →</small>
 
         </a>
 
     </section>
-
 
     <!-- CAMP TOKEN LISTS -->
 
@@ -699,7 +780,7 @@ h2, h3 {
                             <?= h($camp["camp_date"]) ?>
                         </p>
 
-                        <small>Click to view this camp's tokens →</small>
+                        <small>View this camp's tokens →</small>
 
                     </a>
 
@@ -721,8 +802,7 @@ h2, h3 {
 
     </section>
 
-
-    <!-- SEARCH -->
+    <!-- SEARCH AND FILTER -->
 
     <section class="panel">
 
@@ -731,6 +811,7 @@ h2, h3 {
         <form method="get" action="manage-queue.php" class="filter-grid">
 
             <div class="field">
+
                 <label for="search">Patient Name, ID or Token</label>
 
                 <input
@@ -740,40 +821,53 @@ h2, h3 {
                     value="<?= h($search) ?>"
                     placeholder="Enter patient name or token"
                 >
+
             </div>
 
             <div class="field">
+
                 <label for="status">Queue Status</label>
 
                 <select name="status" id="status">
+
                     <option value="">All statuses</option>
 
                     <?php foreach ($statuses as $option): ?>
-                        <option value="<?= h($option) ?>"
-                            <?= $statusFilter === $option ? "selected" : "" ?>>
+
+                        <option
+                            value="<?= h($option) ?>"
+                            <?= $statusFilter === $option ? "selected" : "" ?>
+                        >
                             <?= h($option) ?>
                         </option>
+
                     <?php endforeach; ?>
 
                 </select>
+
             </div>
 
             <div class="field">
+
                 <label for="camp_id">Health Camp</label>
 
                 <select name="camp_id" id="camp_id">
+
                     <option value="">All camps</option>
 
                     <?php foreach ($camps as $camp): ?>
+
                         <option
                             value="<?= (int)$camp["camp_id"] ?>"
                             <?= $campFilter === (int)$camp["camp_id"] ? "selected" : "" ?>
                         >
                             <?= h($camp["camp_name"]) ?>
                         </option>
+
                     <?php endforeach; ?>
 
                 </select>
+
             </div>
 
             <button class="btn" type="submit">Search</button>
@@ -784,21 +878,26 @@ h2, h3 {
 
     </section>
 
-
-    <!-- PATIENT DETAILS -->
+    <!-- PATIENT RECORDS -->
 
     <?php if ($showRecords): ?>
 
         <h2>
+
             <?php if ($statusFilter !== ""): ?>
+
                 <?= h($statusFilter) ?> Patient Details
 
             <?php elseif ($campFilter !== null): ?>
+
                 <?= h($selectedCampName) ?> - Token List
 
             <?php else: ?>
+
                 Patient Details
+
             <?php endif; ?>
+
         </h2>
 
         <p>
@@ -808,9 +907,15 @@ h2, h3 {
         <?php if (empty($registrations)): ?>
 
             <div class="empty-state">
+
                 <h3>No patient records found</h3>
-                <p>No patients match the selected status, camp or search.</p>
+
+                <p>
+                    No patients match the selected status, camp or search.
+                </p>
+
                 <a class="btn" href="manage-queue.php">Show All</a>
+
             </div>
 
         <?php else: ?>
@@ -818,15 +923,17 @@ h2, h3 {
             <?php foreach ($registrations as $patient): ?>
 
                 <?php
-                    $statusClass = "status-waiting";
 
-                    if ($patient["queue_status"] === "In Consultation") {
-                        $statusClass = "status-consultation";
-                    }
+                $statusClass = "status-waiting";
 
-                    if ($patient["queue_status"] === "Completed") {
-                        $statusClass = "status-completed";
-                    }
+                if ($patient["queue_status"] === "In Consultation") {
+                    $statusClass = "status-consultation";
+                }
+
+                if ($patient["queue_status"] === "Completed") {
+                    $statusClass = "status-completed";
+                }
+
                 ?>
 
                 <article class="patient-card">
@@ -890,21 +997,41 @@ h2, h3 {
                         </div>
 
                         <div class="detail">
+
                             <strong>Current Queue Status</strong>
 
                             <span class="status-badge <?= h($statusClass) ?>">
                                 <?= h($patient["queue_status"]) ?>
                             </span>
+
                         </div>
 
                     </div>
 
-                    <form method="post" action="manage-queue.php" class="update-form">
+                    <!-- UPDATE STATUS FORM -->
+
+                    <form
+                        method="post"
+                        action="manage-queue.php"
+                        class="update-form"
+                    >
+
+                        <input
+                            type="hidden"
+                            name="csrf"
+                            value="<?= h($csrfToken) ?>"
+                        >
 
                         <input
                             type="hidden"
                             name="registration_id"
                             value="<?= (int)$patient["registration_id"] ?>"
+                        >
+
+                        <input
+                            type="hidden"
+                            name="current_status"
+                            value="<?= h($patient["queue_status"]) ?>"
                         >
 
                         <input
@@ -972,11 +1099,14 @@ h2, h3 {
     <?php else: ?>
 
         <div class="empty-state">
+
             <h3>Select a status or health camp</h3>
+
             <p>
                 Click one of the three status cards above
                 to display its patient records.
             </p>
+
         </div>
 
     <?php endif; ?>
@@ -985,74 +1115,3 @@ h2, h3 {
 
 </body>
 </html>
-
-/* Compact patient cards */
-.patient-card {
-    padding: 12px 16px;
-    margin: 10px 0;
-    border-radius: 10px;
-}
-
-/* Reduce space in patient heading */
-.patient-top {
-    margin-bottom: 8px;
-    gap: 8px;
-}
-
-.patient-top h3 {
-    font-size: 17px;
-}
-
-/* Smaller token badge */
-.token {
-    padding: 5px 10px;
-    font-size: 13px;
-}
-
-/* Compact patient information */
-.patient-details {
-    grid-template-columns: repeat(2, 1fr);
-    gap: 7px;
-    margin: 10px 0;
-}
-
-.detail {
-    padding: 8px 11px;
-    font-size: 13px;
-}
-
-.detail strong {
-    font-size: 12px;
-    margin-bottom: 3px;
-}
-
-/* Compact status update section */
-.update-form {
-    padding-top: 10px;
-    gap: 10px;
-}
-
-.update-form .field label {
-    font-size: 13px;
-}
-
-.update-form .field select {
-    padding: 8px;
-    min-height: 36px;
-}
-
-.update-form .btn {
-    padding: 9px 14px;
-    font-size: 13px;
-}
-
-/* Mobile layout */
-@media (max-width: 600px) {
-    .patient-details {
-        grid-template-columns: 1fr;
-    }
-
-    .patient-card {
-        padding: 10px;
-    }
-}

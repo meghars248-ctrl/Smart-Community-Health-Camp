@@ -1,11 +1,12 @@
-# Local database configuration
+
+# Local database credentials
 database.php
 
-# Database backups
-*.sql
-
-# Temporary files
-*.log
-
-# Local environment files
+# Environment files
 .env
+
+# Database backups only
+health_camp_db*.sql
+
+# Temporary files and logs
+*.log

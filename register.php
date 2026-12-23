@@ -1,245 +1,194 @@
 
 <?php
-require_once "database.php";
+require_once __DIR__ . '/includes/lib.php';
+require_once __DIR__ . '/includes/tokens.php';
 
-$message = "";
+$message = '';
+$success = false;
 $tokenNumber = null;
 $patientId = null;
-$registrationType = "Online";
 
-$selectedCampId = isset($_GET["camp_id"])
-    ? (int)$_GET["camp_id"]
-    : 0;
+$patientName = '';
+$age = '';
+$gender = '';
+$phone = '';
+
+$selectedCampId = (int)($_GET['camp_id'] ?? 0);
 
 $isOnSpot = (
-    isset($_GET["type"]) &&
-    $_GET["type"] === "On-Spot" &&
-    $selectedCampId > 0
+    ($_GET['type'] ?? '') === 'On-Spot'
+    && $selectedCampId > 0
 );
 
-$registrationType = $isOnSpot ? "On-Spot" : "Online";
+$registrationType = $isOnSpot ? 'On-Spot' : 'Online';
 
 $selectedCamp = null;
 $camps = [];
 
-// Fetch available health camps.
+// LOAD CAMPS
 try {
-    $campStmt = $pdo->query("
-        SELECT camp_id, camp_name, location, camp_date
+    $stmt = $pdo->query("
+        SELECT camp_id, camp_name, location, camp_date, status
         FROM health_camps
         ORDER BY camp_date ASC
     ");
 
-    $camps = $campStmt->fetchAll(PDO::FETCH_ASSOC);
+    $camps = $stmt->fetchAll(PDO::FETCH_ASSOC);
 
-    // Fetch the selected camp for QR registration.
     if ($isOnSpot) {
         $stmt = $pdo->prepare("
-            SELECT camp_id, camp_name, location, camp_date
+            SELECT camp_id, camp_name, location, camp_date, status
             FROM health_camps
             WHERE camp_id = ?
+            LIMIT 1
         ");
 
         $stmt->execute([$selectedCampId]);
         $selectedCamp = $stmt->fetch(PDO::FETCH_ASSOC);
 
         if (!$selectedCamp) {
-            $message = "The selected health camp does not exist.";
+            $message = 'Selected health camp does not exist.';
         }
     }
-} catch (PDOException $e) {
-    error_log($e->getMessage());
-    $message = "Unable to load health camps. Please try again.";
+} catch (PDOException $ex) {
+    error_log($ex->getMessage());
+    $message = 'Unable to load health camps. Please try again.';
 }
 
+// HANDLE REGISTRATION
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && $message === '') {
 
-// Process patient registration.
-if ($_SERVER["REQUEST_METHOD"] === "POST" && $message === "") {
+    $patientName = trim($_POST['patient_name'] ?? '');
+    $age = trim($_POST['age'] ?? '');
+    $gender = trim($_POST['gender'] ?? '');
+    $phone = trim($_POST['phone'] ?? '');
 
-    $patientName = trim($_POST["patient_name"] ?? "");
-    $age = filter_var($_POST["age"] ?? null, FILTER_VALIDATE_INT);
-    $gender = trim($_POST["gender"] ?? "");
-    $phone = trim($_POST["phone"] ?? "");
-
-    // Select the camp.
-    $campId = $isOnSpot
-        ? $selectedCampId
-        : (int)($_POST["camp_id"] ?? 0);
-
-    $registrationType = $isOnSpot ? "On-Spot" : "Online";
-
-    // Basic phone number validation.
-    $cleanPhone = preg_replace('/[\s()+-]/', '', $phone);
-
-    if (
-        $patientName === "" ||
-        $age === false ||
-        $age < 1 ||
-        $age > 120 ||
-        !in_array($gender, ["Male", "Female", "Other"], true) ||
-        !preg_match('/^[0-9]{7,15}$/', $cleanPhone) ||
-        $campId <= 0
-    ) {
-        $message = "Please enter valid patient details and select a camp.";
-
+    if (!hash_equals(csrf(), $_POST['csrf'] ?? '')) {
+        $message = 'Invalid request. Please reload the page.';
     } else {
 
-        try {
-
-            // Confirm that the camp exists.
-            $checkCamp = $pdo->prepare("
-                SELECT camp_id
-                FROM health_camps
-                WHERE camp_id = ?
-            ");
-
-            $checkCamp->execute([$campId]);
-
-            if (!$checkCamp->fetchColumn()) {
-                throw new Exception("Invalid health camp selected.");
-            }
-
-            // Start database transaction.
-            $pdo->beginTransaction();
-
-            /*
-             * IMPORTANT:
-             * Use the phone number to identify an existing patient.
-             * If the patient already exists, reuse the same patient_id.
-             * Do not create another patient profile for another camp.
-             */
-            $findPatient = $pdo->prepare("
-                SELECT patient_id
-                FROM patients
-                WHERE TRIM(phone) = ?
-                ORDER BY patient_id ASC
-                LIMIT 1
-                FOR UPDATE
-            ");
-
-            $findPatient->execute([$cleanPhone]);
-
-            $existingPatientId = $findPatient->fetchColumn();
-
-            if ($existingPatientId) {
-
-                // Existing patient: reuse the same Patient ID.
-                $patientId = (int)$existingPatientId;
-
-            } else {
-
-                // New patient: create a new patient profile.
-                $insertPatient = $pdo->prepare("
-                    INSERT INTO patients
-                        (full_name, age, gender, phone)
-                    VALUES (?, ?, ?, ?)
-                ");
-
-                $insertPatient->execute([
-                    $patientName,
-                    $age,
-                    $gender,
-                    $cleanPhone
-                ]);
-
-                $patientId = (int)$pdo->lastInsertId();
-            }
-
-            /*
-             * Prevent the same patient from registering twice
-             * for the same health camp.
-             *
-             * The patient can register for a different camp.
-             */
-            $checkRegistration = $pdo->prepare("
-                SELECT registration_id, token_number
-                FROM registrations
-                WHERE patient_id = ? AND camp_id = ?
-                LIMIT 1
-            ");
-
-            $checkRegistration->execute([
-                $patientId,
-                $campId
-            ]);
-
-            $alreadyRegistered = $checkRegistration->fetch(
-                PDO::FETCH_ASSOC
+        $campId = $isOnSpot
+            ? $selectedCampId
+            : filter_var(
+                $_POST['camp_id'] ?? '',
+                FILTER_VALIDATE_INT
             );
 
-            if ($alreadyRegistered) {
-                throw new Exception(
-                    "This patient is already registered for this camp. " .
-                    "Existing token number: " .
-                    (int)$alreadyRegistered["token_number"]
-                );
+        $cleanPhone = preg_replace('/[^0-9]/', '', $phone);
+
+        $validAge = filter_var(
+            $age,
+            FILTER_VALIDATE_INT
+        );
+
+        // VALIDATE PATIENT DETAILS
+        if (
+            $patientName === '' ||
+            strlen($patientName) > 150 ||
+            $validAge === false ||
+            $validAge < 1 ||
+            $validAge > 120 ||
+            !in_array($gender, ['Male', 'Female', 'Other'], true) ||
+            !preg_match('/^[0-9]{10,15}$/', $cleanPhone) ||
+            !$campId ||
+            $campId < 1
+        ) {
+            $message = 'Please enter valid patient details and select a camp.';
+        } else {
+
+            try {
+
+                // VERIFY SELECTED CAMP
+                $stmt = $pdo->prepare("
+                    SELECT camp_id, status, camp_date
+                    FROM health_camps
+                    WHERE camp_id = ?
+                    LIMIT 1
+                ");
+
+                $stmt->execute([$campId]);
+                $campCheck = $stmt->fetch(PDO::FETCH_ASSOC);
+
+                if (!$campCheck) {
+
+                    $message = 'Selected health camp does not exist.';
+
+                } elseif (
+                    !in_array(
+                        $campCheck['status'],
+                        ['Planned', 'Active'],
+                        true
+                    ) ||
+                    $campCheck['camp_date'] < date('Y-m-d')
+                ) {
+
+                    $message = 'Registration is unavailable for this health camp.';
+
+                } else {
+
+                    // REGISTER PATIENT AND GENERATE TOKEN
+                    [$patientId, $tokenNumber] = register_patient(
+                        $pdo,
+                        (int)$campId,
+                        [
+                            'name' => $patientName,
+                            'age' => $validAge,
+                            'gender' => $gender,
+                            'phone' => $cleanPhone
+                        ],
+                        $registrationType
+                    );
+
+                    $success = true;
+                    $message = 'Registration successful!';
+                }
+
+            } catch (Throwable $ex) {
+
+                error_log($ex->getMessage());
+
+                $patientId = null;
+                $tokenNumber = null;
+
+                $errorText = strtolower($ex->getMessage());
+
+                if (strpos($errorText, 'already registered') !== false) {
+
+                    $message = 'This patient is already registered for this camp.';
+
+                } elseif (strpos($errorText, 'camp not found') !== false) {
+
+                    $message = 'Selected health camp does not exist.';
+
+                } else {
+
+                    $message = 'Registration failed. Please check the details and try again.';
+                }
             }
-
-            /*
-             * Generate token separately for each camp.
-             * Every camp starts its own token sequence.
-             */
-            $tokenStmt = $pdo->prepare("
-                SELECT COALESCE(MAX(token_number), 0) + 1
-                FROM registrations
-                WHERE camp_id = ?
-            ");
-
-            $tokenStmt->execute([$campId]);
-
-            $tokenNumber = (int)$tokenStmt->fetchColumn();
-
-            // Insert the registration using the same patient_id.
-            $registrationStmt = $pdo->prepare("
-                INSERT INTO registrations
-                (
-                    patient_id,
-                    camp_id,
-                    token_number,
-                    registration_type,
-                    queue_status,
-                    registered_at
-                )
-                VALUES (?, ?, ?, ?, 'Waiting', NOW())
-            ");
-
-            $registrationStmt->execute([
-                $patientId,
-                $campId,
-                $tokenNumber,
-                $registrationType
-            ]);
-
-            // Save all changes.
-            $pdo->commit();
-
-            $message = "Registration successful!";
-
-        } catch (Throwable $e) {
-
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-
-            error_log($e->getMessage());
-
-            $tokenNumber = null;
-            $patientId = null;
-
-            $message = "Registration failed: " . $e->getMessage();
         }
     }
+}
+
+$csrfToken = csrf();
+
+// OUTPUT ESCAPING
+function registration_e($value) {
+    return htmlspecialchars(
+        (string)$value,
+        ENT_QUOTES,
+        'UTF-8'
+    );
 }
 ?>
 
 <!DOCTYPE html>
-<html lang="en">
+<html lang="<?= registration_e(lang()) ?>">
 
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
-<title>Patient Registration</title>
+<title>Patient Registration | Smart Community Health Camp</title>
 
 <style>
 * {
@@ -247,11 +196,40 @@ if ($_SERVER["REQUEST_METHOD"] === "POST" && $message === "") {
 }
 
 body {
-    font-family: Arial, sans-serif;
+    font-family: Arial, Helvetica, sans-serif;
     background: #f0f6ff;
     margin: 0;
     padding: 20px;
     color: #24364b;
+}
+
+header {
+    max-width: 750px;
+    margin: 0 auto 20px;
+    padding: 18px;
+    background: #075bb5;
+    color: white;
+    border-radius: 12px;
+}
+
+header h2 {
+    margin-top: 0;
+}
+
+nav {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 15px;
+}
+
+nav a {
+    color: white;
+    text-decoration: none;
+    font-weight: bold;
+}
+
+nav a:hover {
+    text-decoration: underline;
 }
 
 .container {
@@ -285,6 +263,12 @@ select {
     background: white;
 }
 
+input:focus,
+select:focus {
+    outline: 2px solid #c5e3ff;
+    border-color: #0875d1;
+}
+
 button {
     width: 100%;
     margin-top: 25px;
@@ -308,6 +292,12 @@ button:hover {
     background: #e8f4ff;
     border-radius: 8px;
     color: #123d75;
+    line-height: 1.6;
+}
+
+.success-message {
+    background: #e8ffe8;
+    color: #08753c;
 }
 
 .camp-info {
@@ -315,6 +305,7 @@ button:hover {
     padding: 18px;
     border-radius: 10px;
     margin-bottom: 20px;
+    line-height: 1.6;
 }
 
 .token-box {
@@ -337,7 +328,15 @@ button:hover {
     color: #123d75;
 }
 
-@media (max-width: 600px) {
+.home-link {
+    display: inline-block;
+    margin-top: 20px;
+    color: #075bb5;
+    font-weight: bold;
+    text-decoration: none;
+}
+
+@media(max-width:600px) {
     body {
         padding: 10px;
     }
@@ -345,32 +344,47 @@ button:hover {
     .container {
         padding: 20px;
     }
+
+    header {
+        padding: 15px;
+    }
+
+    .token-number {
+        font-size: 40px;
+    }
 }
 </style>
-
 </head>
 
 <body>
+
+<header>
+    <h2>♥ Smart Community Health Camp</h2>
+
+    <nav>
+        <a href="index.php">Home</a>
+        <a href="camp-details.php">Camp Details</a>
+        <a href="queue-status.php">Queue Status</a>
+        <a href="login.php">Login</a>
+    </nav>
+</header>
 
 <div class="container">
 
     <h1>Register for a Health Camp</h1>
 
-    <p>Enter the patient's details below. All fields are required.</p>
+    <p>Enter the patient's details below.</p>
 
-    <?php if ($message !== ""): ?>
-
-        <div class="message" role="status">
-            <?= htmlspecialchars($message, ENT_QUOTES, "UTF-8") ?>
+    <?php if ($message !== ''): ?>
+        <div
+            class="message <?= $success ? 'success-message' : '' ?>"
+            role="status"
+        >
+            <?= registration_e($message) ?>
         </div>
-
     <?php endif; ?>
 
-
-    <?php if (
-        $tokenNumber !== null &&
-        $message === "Registration successful!"
-    ): ?>
+    <?php if ($success && $tokenNumber !== null): ?>
 
         <div class="token-box">
 
@@ -388,81 +402,64 @@ button:hover {
 
             <p>
                 Registration Type:
-                <strong>
-                    <?= htmlspecialchars(
-                        $registrationType,
-                        ENT_QUOTES,
-                        "UTF-8"
-                    ) ?>
-                </strong>
+                <strong><?= registration_e($registrationType) ?></strong>
             </p>
 
             <p>
-                Your Patient ID will remain the same
-                when registering for another camp
-                using the same phone number.
+                Your Patient ID remains the same when you register
+                for another camp using the same name and phone number.
             </p>
 
             <p>Please wait for your turn.</p>
 
-            <a href="register.php"
-               style="color:#075ba5;">
-                Register another patient
+            <a href="queue-status.php">
+                Check Queue Status
+            </a>
+
+            <br>
+
+            <a class="home-link" href="register.php">
+                Register Another Patient
             </a>
 
         </div>
 
     <?php else: ?>
 
-
         <?php if ($isOnSpot && $selectedCamp): ?>
 
             <div class="camp-info">
 
-                <h2>
-                    <?= htmlspecialchars(
-                        $selectedCamp["camp_name"],
-                        ENT_QUOTES,
-                        "UTF-8"
-                    ) ?>
-                </h2>
+                <h2><?= registration_e($selectedCamp['camp_name']) ?></h2>
 
                 <p>
                     <strong>Location:</strong>
-                    <?= htmlspecialchars(
-                        $selectedCamp["location"],
-                        ENT_QUOTES,
-                        "UTF-8"
-                    ) ?>
+                    <?= registration_e($selectedCamp['location']) ?>
                 </p>
 
                 <p>
                     <strong>Date:</strong>
-                    <?= htmlspecialchars(
-                        $selectedCamp["camp_date"],
-                        ENT_QUOTES,
-                        "UTF-8"
-                    ) ?>
+                    <?= registration_e($selectedCamp['camp_date']) ?>
                 </p>
 
-                <p><strong>Registration Type:</strong> On-Spot</p>
+                <p>
+                    <strong>Registration Type:</strong>
+                    On-Spot
+                </p>
 
             </div>
 
         <?php endif; ?>
 
-
         <?php if (!$isOnSpot || $selectedCamp): ?>
 
-            <form method="POST"
-                  action="<?= htmlspecialchars(
-                      $_SERVER["PHP_SELF"] .
-                      ($isOnSpot
-                          ? "?camp_id=" . $selectedCampId . "&type=On-Spot"
-                          : ""),
-                      ENT_QUOTES,
-                      "UTF-8"
-                  ) ?>">
+            <form method="POST" action="">
+
+                <input
+                    type="hidden"
+                    name="csrf"
+                    value="<?= registration_e($csrfToken) ?>"
+                >
 
                 <label for="patient_name">
                     Patient Full Name *
@@ -472,10 +469,10 @@ button:hover {
                     type="text"
                     id="patient_name"
                     name="patient_name"
-                    placeholder="Enter patient's full name"
+                    maxlength="150"
+                    value="<?= registration_e($patientName) ?>"
                     required
                 >
-
 
                 <label for="age">Age *</label>
 
@@ -483,24 +480,34 @@ button:hover {
                     type="number"
                     id="age"
                     name="age"
-                    placeholder="Enter age"
                     min="1"
                     max="120"
+                    value="<?= registration_e($age) ?>"
                     required
                 >
-
 
                 <label for="gender">Gender *</label>
 
                 <select id="gender" name="gender" required>
 
                     <option value="">Select gender</option>
-                    <option value="Male">Male</option>
-                    <option value="Female">Female</option>
-                    <option value="Other">Other</option>
+
+                    <option value="Male"
+                        <?= $gender === 'Male' ? 'selected' : '' ?>>
+                        Male
+                    </option>
+
+                    <option value="Female"
+                        <?= $gender === 'Female' ? 'selected' : '' ?>>
+                        Female
+                    </option>
+
+                    <option value="Other"
+                        <?= $gender === 'Other' ? 'selected' : '' ?>>
+                        Other
+                    </option>
 
                 </select>
-
 
                 <label for="phone">Phone Number *</label>
 
@@ -508,10 +515,11 @@ button:hover {
                     type="tel"
                     id="phone"
                     name="phone"
+                    maxlength="15"
+                    value="<?= registration_e($phone) ?>"
                     placeholder="Enter phone number"
                     required
                 >
-
 
                 <?php if ($isOnSpot && $selectedCamp): ?>
 
@@ -527,23 +535,42 @@ button:hover {
                         Select Health Camp *
                     </label>
 
-                    <select id="camp_id" name="camp_id" required>
+                    <select
+                        id="camp_id"
+                        name="camp_id"
+                        required
+                    >
 
                         <option value="">Choose a camp</option>
 
                         <?php foreach ($camps as $camp): ?>
 
-                            <option value="<?= (int)$camp["camp_id"] ?>">
+                            <?php
+                            $available =
+                                in_array(
+                                    $camp['status'],
+                                    ['Planned', 'Active'],
+                                    true
+                                )
+                                && $camp['camp_date'] >= date('Y-m-d');
+                            ?>
 
-                                <?= htmlspecialchars(
-                                    $camp["camp_name"] . " - " .
-                                    $camp["location"] . " - " .
-                                    $camp["camp_date"],
-                                    ENT_QUOTES,
-                                    "UTF-8"
-                                ) ?>
+                            <?php if ($available): ?>
 
-                            </option>
+                                <option
+                                    value="<?= (int)$camp['camp_id'] ?>"
+                                    <?= isset($_POST['camp_id']) &&
+                                        (int)$_POST['camp_id'] === (int)$camp['camp_id']
+                                        ? 'selected' : '' ?>
+                                >
+                                    <?= registration_e(
+                                        $camp['camp_name'] . ' - ' .
+                                        $camp['location'] . ' - ' .
+                                        $camp['camp_date']
+                                    ) ?>
+                                </option>
+
+                            <?php endif; ?>
 
                         <?php endforeach; ?>
 
@@ -551,20 +578,13 @@ button:hover {
 
                 <?php endif; ?>
 
-
-                <label for="registration_type">
-                    Registration Type
-                </label>
+                <label>Registration Type</label>
 
                 <input
                     type="text"
-                    id="registration_type"
-                    value="<?= $isOnSpot
-                        ? "On-Spot Registration"
-                        : "Online Registration" ?>"
+                    value="<?= $isOnSpot ? 'On-Spot Registration' : 'Online Registration' ?>"
                     readonly
                 >
-
 
                 <button type="submit">
                     Register and Get Token →

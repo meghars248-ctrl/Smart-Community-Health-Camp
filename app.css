@@ -1,0 +1,17 @@
+:root{--ink:#17333a;--leaf:#0f6b5c;--bg:#f3f8f7;--line:#c5dad5;--warn:#8a4b00;--warnbg:#fff0cc}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 "Noto Sans Kannada","Nirmala UI",Tunga,sans-serif}
+header,main{max-width:900px;margin:auto;padding:16px}
+header,.bar{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+button,input{font:inherit;min-height:44px;border-radius:6px;border:1px solid var(--leaf);padding:4px 12px}
+button{background:#fff;color:var(--leaf);cursor:pointer}
+:focus-visible{outline:3px solid #e09a00;outline-offset:2px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px}
+.card{text-align:left;padding:16px;border-top:6px solid var(--leaf)}
+.card strong{display:block;font-size:2rem}
+.banner,.row.low{background:var(--warnbg);border:2px solid var(--warn);padding:12px;border-radius:6px}
+dialog{width:min(640px,94vw);max-height:88vh;border:1px solid var(--line);border-radius:10px}
+.row{border-bottom:1px solid var(--line);padding:12px 0}
+.row h3,.row p{margin:0 0 4px}
+.row label{display:block}.row input{display:block;width:100%}.row button{margin:8px 8px 0 0}
+textarea{display:block;width:100%;font:inherit;padding:8px;margin:8px 0}input[type=checkbox]{display:inline!important;width:auto!important;min-height:0}
